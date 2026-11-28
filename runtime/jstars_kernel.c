@@ -125,6 +125,24 @@ static __thread int t_exit_armed;
 static void* host_thread_start(void* p) {
     GuestThread* g = p;
     t_self = g;
+    // JSTARS_THREAD_DELAY_MS=N (positive control for the intro->title race):
+    // stall every newly started guest thread whose name does not contain
+    // "video" for N ms, so the video thread starts first / runs uncontended.
+    // If the parked build (no inline code at all) then falls with the same
+    // 0x222f5 signature, the race is in the game (timing distribution), not
+    // in codegen. A clean run does NOT exonerate anything (weak control: a
+    // startup shift may not survive 40 s to the transition). Cap 5000 ms.
+    { static int dms = -2;
+      if (dms == -2) { const char* e = getenv("JSTARS_THREAD_DELAY_MS"); dms = 0;
+          if (e && *e) { dms = atoi(e); if (dms < 0) dms = 0; if (dms > 5000) dms = 5000; } }
+      if (dms > 0 && !strstr(g->name, "video")) {
+          rt_logf("thread '%s' delayed %d ms at start (JSTARS_THREAD_DELAY_MS)", g->name, dms);
+#ifdef _WIN32
+          Sleep((DWORD)dms);
+#else
+          { struct timespec ts = {dms / 1000, (long)(dms % 1000) * 1000000}; nanosleep(&ts, NULL); }
+#endif
+      } }
     const uint16_t cw = 0x037F;
     __asm__ volatile("fldcw %0" : : "m"(cw));
     rt_logf("thread '%s' started", g->name);

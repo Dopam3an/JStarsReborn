@@ -5,6 +5,9 @@
 #include "jstars_rt.h"
 #include "jstars_os.h"
 #include "jstars_isa.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
@@ -186,6 +189,386 @@ static void selftest_sonypad(void) {
           "sony pad: DualShock 4 Bluetooth rumble report padded to the device length, CRC-32");
     CHECK(os_sonypad_rumble_report(w, sizeof w, 1, 0, 0, 0, 1, 1) == 0 && os_sonypad_rumble_report(w, 40, 0, 1, 78, 0, 1, 1) == 0,
           "sony pad: no rumble report without an output report length or room");
+}
+
+// ---- LZCNT/TZCNT inline-block execution differential (game-26 boot crash) ----
+// Builds the replacement block for each of the 41 real game sites (exact bytes from the
+// JSTARS_LZCNT_TRACE log), executes it in an RX area and compares value + CF/ZF against
+// jsi_emulate. No inline asm: the wrapper is emitted as bytes (movabs setup + block copy
+// + movabs stores + pushfq/pop + ret, all position-independent), so this builds anywhere.
+// x86 reg numbering: 0 rax, 1 rcx, 2 rdx, 3 rbx, 4 rsp, 5 rbp, 6 rsi, 7 rdi, 8-15 r8-r15.
+typedef struct {
+    const char *name; uint8_t b[15]; uint8_t n, is_lz, w, dst;
+    int src;                       // >= 0: register source; -1: memory operand
+    int base, idx, scale; uint32_t disp; // memory form (idx < 0: no index)
+} LzCase;
+static const LzCase lzcases[] = {
+    {"0x47d819", {0xF3,0x48,0x0F,0xBD,0xC8}, 5, 1,1, 1, 0, -1,-1,0,0},
+    {"0x47dc6b", {0xF3,0x48,0x0F,0xBD,0xC8}, 5, 1,1, 1, 0, -1,-1,0,0},
+    {"0x87278a", {0xF3,0x49,0x0F,0xBD,0xC1}, 5, 1,1, 0, 9, -1,-1,0,0},
+    {"0x8727a5", {0xF3,0x48,0x0F,0xBD,0xC2}, 5, 1,1, 0, 2, -1,-1,0,0},
+    {"0x87284c", {0xF3,0x49,0x0F,0xBD,0xCB}, 5, 1,1, 1,11, -1,-1,0,0},
+    {"0x8729af", {0xF3,0x41,0x0F,0xBD,0xC0}, 5, 1,0, 0, 8, -1,-1,0,0},
+    {"0x873bbf", {0xF3,0x48,0x0F,0xBD,0xD0}, 5, 1,1, 2, 0, -1,-1,0,0},
+    {"0x87414f", {0xF3,0x48,0x0F,0xBC,0xD0}, 5, 0,1, 2, 0, -1,-1,0,0},
+    {"0x8745f1", {0xF3,0x49,0x0F,0xBD,0xD1}, 5, 1,1, 2, 9, -1,-1,0,0},
+    {"0x87460b", {0xF3,0x48,0x0F,0xBD,0xD7}, 5, 1,1, 2, 7, -1,-1,0,0},
+    {"0x874cbd", {0xF3,0x41,0x0F,0xBD,0xF3}, 5, 1,0, 6,11, -1,-1,0,0},
+    {"0x874cd9", {0xF3,0x41,0x0F,0xBD,0xF2}, 5, 1,0, 6,10, -1,-1,0,0},
+    {"0x876a1c", {0xF3,0x49,0x0F,0xBD,0xC3}, 5, 1,1, 0,11, -1,-1,0,0},
+    {"0x876a36", {0xF3,0x48,0x0F,0xBD,0xC6}, 5, 1,1, 0, 6, -1,-1,0,0},
+    {"0x8783ac", {0xF3,0x41,0x0F,0xBD,0xC9}, 5, 1,0, 1, 9, -1,-1,0,0},
+    {"0x87842c", {0xF3,0x44,0x0F,0xBD,0xD9}, 5, 1,0,11, 1, -1,-1,0,0},
+    {"0x878431", {0xF3,0x41,0x0F,0xBD,0xC1}, 5, 1,0, 0, 9, -1,-1,0,0},
+    {"0x878463", {0xF3,0x44,0x0F,0xBD,0xDE}, 5, 1,0,11, 6, -1,-1,0,0},
+    {"0x87846c", {0xF3,0x41,0x0F,0xBD,0xC1}, 5, 1,0, 0, 9, -1,-1,0,0},
+    {"0x8786a1", {0xF3,0x49,0x0F,0xBD,0xDA}, 5, 1,1, 3,10, -1,-1,0,0},
+    {"0x8786a6", {0xF3,0x48,0x0F,0xBD,0xC6}, 5, 1,1, 0, 6, -1,-1,0,0},
+    {"0x878733", {0xF3,0x49,0x0F,0xBD,0xD2}, 5, 1,1, 2,10, -1,-1,0,0},
+    {"0x878738", {0xF3,0x48,0x0F,0xBD,0xC6}, 5, 1,1, 0, 6, -1,-1,0,0},
+    {"0x878775", {0xF3,0x49,0x0F,0xBD,0xD1}, 5, 1,1, 2, 9, -1,-1,0,0},
+    {"0x87877d", {0xF3,0x48,0x0F,0xBD,0xC6}, 5, 1,1, 0, 6, -1,-1,0,0},
+    {"0x8788cc", {0xF3,0x49,0x0F,0xBC,0xCA}, 5, 0,1, 1,10, -1,-1,0,0},
+    {"0x87898d", {0xF3,0x49,0x0F,0xBC,0xC9}, 5, 0,1, 1, 9, -1,-1,0,0},
+    {"0x8789ba", {0xF3,0x44,0x0F,0xBD,0xCE}, 5, 1,0, 9, 6, -1,-1,0,0},
+    {"0x875335", {0xF3,0x48,0x0F,0xBC,0xC7}, 5, 0,1, 0, 7, -1,-1,0,0},
+    {"0x875345", {0xF3,0x48,0x0F,0xBC,0xC6}, 5, 0,1, 0, 6, -1,-1,0,0},
+    {"0x47d81e", {0xF3,0x4B,0x0F,0xBD,0x94,0x37,0xA8,0x03,0x00,0x00}, 10, 1,1, 2, -1, 15,14,1,0x3a8},
+    {"0x47d8bc", {0xF3,0x4B,0x0F,0xBD,0x84,0x37,0xC8,0x03,0x00,0x00}, 10, 1,1, 0, -1, 15,14,1,0x3c8},
+    {"0x47d949", {0xF3,0x4B,0x0F,0xBD,0x84,0x37,0xD8,0x03,0x00,0x00}, 10, 1,1, 0, -1, 15,14,1,0x3d8},
+    {"0x47d9d6", {0xF3,0x4B,0x0F,0xBD,0x84,0x37,0xE8,0x03,0x00,0x00}, 10, 1,1, 0, -1, 15,14,1,0x3e8},
+    {"0x47da1b", {0xF3,0x49,0x0F,0xBD,0x84,0x17,0xF8,0x03,0x00,0x00}, 10, 1,1, 0, -1, 15, 2,1,0x3f8},
+    {"0x47dc70", {0xF3,0x49,0x0F,0xBD,0x94,0x3F,0xA8,0x03,0x00,0x00}, 10, 1,1, 2, -1, 15,7,1,0x3a8},
+    {"0x47dd11", {0xF3,0x49,0x0F,0xBD,0x84,0x3F,0xC8,0x03,0x00,0x00}, 10, 1,1, 0, -1, 15,7,1,0x3c8},
+    {"0x47dda8", {0xF3,0x49,0x0F,0xBD,0x84,0x3F,0xD8,0x03,0x00,0x00}, 10, 1,1, 0, -1, 15,7,1,0x3d8},
+    {"0x47de3f", {0xF3,0x49,0x0F,0xBD,0x84,0x3F,0xE8,0x03,0x00,0x00}, 10, 1,1, 0, -1, 15,7,1,0x3e8},
+    {"0x47de6e", {0xF3,0x49,0x0F,0xBD,0x84,0x3F,0xF8,0x03,0x00,0x00}, 10, 1,1, 0, -1, 15,7,1,0x3f8},
+    {"0x47e32a", {0xF3,0x49,0x0F,0xBD,0x85,0x68,0x0C,0x00,0x00}, 9, 1,1, 0, -1, 13,-1,1,0xc68},
+    {"0x47b120a", {0x66,0xF3,0x0F,0xBD,0xC8}, 5, 1,2, 1, 0, -1,-1,0,0},
+    {"0x47b120b", {0x66,0xF3,0x0F,0xBC,0xC8}, 5, 0,2, 1, 0, -1,-1,0,0},
+    {"0x47b120c", {0x66,0xF3,0x41,0x0F,0xBD,0xC8}, 6, 1,2, 1, 8, -1,-1,0,0},
+    {"0x47b120d", {0x66,0xF3,0x0F,0xBD,0x8C,0x3E,0xA8,0x03,0x00,0x00}, 10, 1,2, 1, -1, 6,7,1,0x3a8},
+};
+static const uint64_t lzvals[] = {0,1,2,3,7,8,9,15,16,17,31,32,33,63,64,65,0x8000u,
+    0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu, 0x100000000ull, 0x200000000ull,
+    0xFFFFFFFFFFFFFFFFull, 0x8000000000000000ull, 0x123456789ABCDEF0ull,
+    0xAAAAAAAAAAAAAAAAull, 0x5555555555555555ull, 0x0000000100000000ull};
+#define LZCANARY 0xC0FFEE11C0FFEE11ull
+static uint8_t lzexec_area[8192] __attribute__((aligned(4096)));
+static uint64_t lzexec_outval, lzexec_outflags;
+static uint8_t *lz_e8(uint8_t *p, uint8_t v) { *p++ = v; return p; }
+static uint8_t *lz_e64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); return p + 8; }
+static uint8_t *lz_movabs(uint8_t *p, unsigned r, uint64_t v) { // movabs r, imm64 (full 64 bits)
+    p = lz_e8(p, (uint8_t)(0x48 | ((r >> 3) & 1)));
+    p = lz_e8(p, (uint8_t)(0xB8 | (r & 7)));
+    return lz_e64(p, v);
+}
+static void selftest_lzcnt_exec(void) {
+    if (os_protect(lzexec_area, sizeof lzexec_area, OS_PROT_R | OS_PROT_W | OS_PROT_X) != 0) {
+        CHECK(0, "isa exec: code area made executable");
+        return;
+    }
+    CHECK(sizeof lzcases / sizeof *lzcases == 45, "isa exec: 41 + 4 16-bit sites in the battery");
+    rt_logf("isa exec: battery rev 2026-11-28l (red-zone step-over + rsp-dst reject + spin delay; wrap-offset fix in the test)");
+    static uint8_t membuf[16384];
+    static uint8_t build[256];
+    for (size_t ci = 0; ci < sizeof lzcases / sizeof *lzcases; ++ci) {
+        const LzCase *c = &lzcases[ci];
+        if (c->dst == 4 || c->dst == 5 || c->src == 4 || c->src == 5 ||
+            c->base == 4 || c->base == 5 || c->idx == 4 || c->idx == 5) {
+            CHECK(0, "isa exec: no site may use rsp/rbp (the runner keeps the real ones)");
+            continue;
+        }
+        if (c->dst == 10) {
+            CHECK(0, "isa exec: no site may target r10 (the runner's scratch)");
+            continue;
+        }
+        size_t olen = 0;
+        size_t nb = jsi_fast_build_lzcnt(build, sizeof build, (uint64_t)(uintptr_t)lzexec_area,
+                                         c->b, c->n, (uint64_t)(uintptr_t)lzexec_area + 0x1000, &olen);
+        if (!nb || olen != c->n || nb < 5 || nb > sizeof build - 64) {
+            ++g_checks; ++g_fail;
+            rt_logf("SELFTEST FAIL: isa exec: block builds for the real site %s (nb=%u olen=%u n=%u) (%s:%d)",
+                    c->name, (unsigned)nb, (unsigned)olen, (unsigned)c->n, __FILE__, __LINE__);
+            continue;
+        }
+        // Wrapper: movabs setup (canary everywhere, then the real inputs) + block copy
+        // (without its final jmp) + movabs stores of D and flags + ret. Position-independent.
+        for (size_t vi = 0; vi < sizeof lzvals / sizeof *lzvals; ++vi) {
+            uint64_t v = lzvals[vi];
+            int idxvals[2] = {0, 8};
+            for (int ii = 0; ii < (c->src < 0 && c->idx >= 0 ? 2 : 1); ++ii) {
+                uint64_t regs[16];
+                for (int r = 0; r < 16; ++r) regs[r] = LZCANARY;
+                uint64_t eff = 0;
+                if (c->src < 0) {
+                    uint64_t idxv = c->idx >= 0 ? (uint64_t)idxvals[ii] : 0;
+                    eff = (uint64_t)(uintptr_t)membuf + idxv * (uint64_t)c->scale + c->disp;
+                    if (eff + 8 > (uint64_t)(uintptr_t)membuf + sizeof membuf) {
+                        CHECK(0, "isa exec: test address in range");
+                        continue;
+                    }
+                    memcpy((void *)(uintptr_t)eff, &v, 8);
+                    regs[c->base] = (uint64_t)(uintptr_t)membuf;
+                    if (c->idx >= 0) regs[c->idx] = idxv;
+                } else {
+                    regs[c->src] = v;
+                }
+                uint8_t *p = lzexec_area;
+                // The wrapper runs as a real call, so it must preserve the caller's
+                // callee-saved registers (rbx/rsi/rdi/r12-r15): the setup below
+                // overwrites every register, and optimized callers keep loop state
+                // in them (without this, the first call already kills the process).
+                p = lz_e8(p, 0x53); // push rbx
+                p = lz_e8(p, 0x56); // push rsi
+                p = lz_e8(p, 0x57); // push rdi
+                p = lz_e8(p, 0x41); p = lz_e8(p, 0x54); // push r12
+                p = lz_e8(p, 0x41); p = lz_e8(p, 0x55); // push r13
+                p = lz_e8(p, 0x41); p = lz_e8(p, 0x56); // push r14
+                p = lz_e8(p, 0x41); p = lz_e8(p, 0x57); // push r15
+                for (int r = 0; r < 16; ++r) {
+                    if (r == 4 || r == 5) continue; // keep the real rsp/rbp (unused by every site)
+                    p = lz_movabs(p, (unsigned)r, regs[r]);
+                }
+                memcpy(p, build, nb - 5); p += nb - 5;
+                p = lz_movabs(p, 10, (uint64_t)(uintptr_t)&lzexec_outval);
+                // mov [r10], D
+                p = lz_e8(p, (uint8_t)(0x48 | 0x01 | (((c->dst >> 3) & 1) << 2)));
+                p = lz_e8(p, 0x89);
+                p = lz_e8(p, (uint8_t)(0x04 | ((c->dst & 7) << 3)));
+                p = lz_e8(p, 0x22);
+                p = lz_movabs(p, 10, (uint64_t)(uintptr_t)&lzexec_outflags);
+                p = lz_e8(p, 0x9C); // pushfq
+                p = lz_e8(p, 0x41); p = lz_e8(p, 0x8F); p = lz_e8(p, 0x04); p = lz_e8(p, 0x22); // pop [r10] (8F only allows /0)
+                p = lz_e8(p, 0x41); p = lz_e8(p, 0x5F); // pop r15
+                p = lz_e8(p, 0x41); p = lz_e8(p, 0x5E); // pop r14
+                p = lz_e8(p, 0x41); p = lz_e8(p, 0x5D); // pop r13
+                p = lz_e8(p, 0x41); p = lz_e8(p, 0x5C); // pop r12
+                p = lz_e8(p, 0x5F); // pop rdi
+                p = lz_e8(p, 0x5E); // pop rsi
+                p = lz_e8(p, 0x5B); // pop rbx
+                p = lz_e8(p, 0xC3); // ret
+                rt_logf("isa exec: running site %s val 0x%llx", c->name, (unsigned long long)v);
+                ((void (*)(void))(uintptr_t)lzexec_area)();
+                // Reference: the fault-path emulator on identical inputs.
+                JsiRegs r; r.rflags = 0x202;
+                for (int k = 0; k < 16; ++k) r.gpr[k] = regs[k];
+                r.gpr[4] = 0; r.gpr[5] = LZCANARY;
+                size_t elen = 0; char mn[16] = {0};
+                int rc = jsi_emulate(c->b, c->n, &r, &elen, mn, sizeof mn);
+                int ok = rc == 1 && elen == c->n;
+                uint64_t expval = r.gpr[c->dst];
+                if (c->w == 0) { expval &= 0xFFFFFFFFu; lzexec_outval &= 0xFFFFFFFFu; }
+                // w == 2 (16-bit): no mask on either side — the full 64-bit compare
+                // also verifies the canary upper halves both sides must preserve.
+                ok = ok && lzexec_outval == expval;
+                ok = ok && ((lzexec_outflags ^ r.rflags) & (JSI_CF | JSI_ZF)) == 0;
+                // The undefined flags must be canonicalized to 0 on BOTH sides
+                // (block pushfq/and/popfq + emulator mask), so neither may leak residue.
+                ok = ok && ((lzexec_outflags | r.rflags) & (JSI_SF | JSI_OF | JSI_AF | JSI_PF)) == 0;
+                if (!ok)
+                    rt_logf("isa exec MISMATCH site %s val 0x%llx: block=0x%llx flags=0x%llx vs emu=0x%llx flags=0x%llx",
+                            c->name, (unsigned long long)v,
+                            (unsigned long long)lzexec_outval, (unsigned long long)lzexec_outflags,
+                            (unsigned long long)expval, (unsigned long long)r.rflags);
+                CHECK(ok, "isa exec: block matches the emulator");
+            }
+        }
+    }
+}
+
+// Spot-check of the JSTARS_LZCNT_SPIN variant on real hardware: the delay loop
+// must preserve source and destination, so the block still matches the emulator
+// bit-exactly (same 64-bit + 6-flag compare as the battery above).
+static void selftest_lzcnt_spin_exec(void) {
+    const LzCase *c = &lzcases[0]; // 0x47d819: lzcnt rax,[r15+rdx+0x3f8]
+    static const uint64_t vals[] = {0, 1, 0x80000000u, 0xFFFFFFFFFFFFFFFFull, 0x123456789ABCDEF0ull};
+#ifdef _WIN32
+    _putenv("JSTARS_LZCNT_SPIN=5000");
+#else
+    setenv("JSTARS_LZCNT_SPIN", "5000", 1);
+#endif
+    static uint8_t build[256];
+    size_t olen = 0;
+    size_t nb = jsi_fast_build_lzcnt(build, sizeof build, (uint64_t)(uintptr_t)lzexec_area,
+                                     c->b, c->n, (uint64_t)(uintptr_t)lzexec_area + 0x1000, &olen);
+#ifdef _WIN32
+    _putenv("JSTARS_LZCNT_SPIN=");
+#else
+    unsetenv("JSTARS_LZCNT_SPIN");
+#endif
+    if (!nb || olen != c->n || nb < 5 || nb > sizeof build - 64) {
+        ++g_checks; ++g_fail;
+        rt_logf("SELFTEST FAIL: isa exec: spin block builds for site %s (nb=%u olen=%u n=%u)",
+                c->name, (unsigned)nb, (unsigned)olen, (unsigned)c->n);
+        return;
+    }
+    static uint8_t membuf[16384];
+    for (size_t vi = 0; vi < sizeof vals / sizeof *vals; ++vi) {
+        uint64_t v = vals[vi];
+        uint64_t regs[16];
+        for (int r = 0; r < 16; ++r) regs[r] = LZCANARY;
+        uint64_t eff = (uint64_t)(uintptr_t)membuf + c->disp;
+        memcpy((void *)(uintptr_t)eff, &v, 8);
+        regs[c->base] = (uint64_t)(uintptr_t)membuf;
+        regs[c->idx] = 0;
+        uint8_t *p = lzexec_area;
+        p = lz_e8(p, 0x53); p = lz_e8(p, 0x56); p = lz_e8(p, 0x57);
+        p = lz_e8(p, 0x41); p = lz_e8(p, 0x54);
+        p = lz_e8(p, 0x41); p = lz_e8(p, 0x55);
+        p = lz_e8(p, 0x41); p = lz_e8(p, 0x56);
+        p = lz_e8(p, 0x41); p = lz_e8(p, 0x57);
+        for (int r = 0; r < 16; ++r) {
+            if (r == 4 || r == 5) continue;
+            p = lz_movabs(p, (unsigned)r, regs[r]);
+        }
+        memcpy(p, build, nb - 5); p += nb - 5;
+        p = lz_movabs(p, 10, (uint64_t)(uintptr_t)&lzexec_outval);
+        p = lz_e8(p, (uint8_t)(0x48 | 0x01 | (((c->dst >> 3) & 1) << 2)));
+        p = lz_e8(p, 0x89);
+        p = lz_e8(p, (uint8_t)(0x04 | ((c->dst & 7) << 3)));
+        p = lz_e8(p, 0x22);
+        p = lz_movabs(p, 10, (uint64_t)(uintptr_t)&lzexec_outflags);
+        p = lz_e8(p, 0x9C);
+        p = lz_e8(p, 0x41); p = lz_e8(p, 0x8F); p = lz_e8(p, 0x04); p = lz_e8(p, 0x22);
+        p = lz_e8(p, 0x41); p = lz_e8(p, 0x5F);
+        p = lz_e8(p, 0x41); p = lz_e8(p, 0x5E);
+        p = lz_e8(p, 0x41); p = lz_e8(p, 0x5D);
+        p = lz_e8(p, 0x41); p = lz_e8(p, 0x5C);
+        p = lz_e8(p, 0x5F); p = lz_e8(p, 0x5E); p = lz_e8(p, 0x5B);
+        p = lz_e8(p, 0xC3);
+        rt_logf("isa exec: running spin site %s val 0x%llx", c->name, (unsigned long long)v);
+        ((void (*)(void))(uintptr_t)lzexec_area)();
+        JsiRegs r; r.rflags = 0x202;
+        for (int k = 0; k < 16; ++k) r.gpr[k] = regs[k];
+        r.gpr[4] = 0; r.gpr[5] = LZCANARY;
+        size_t elen = 0; char mn[16] = {0};
+        int rc = jsi_emulate(c->b, c->n, &r, &elen, mn, sizeof mn);
+        int ok = rc == 1 && elen == c->n;
+        uint64_t expval = r.gpr[c->dst];
+        ok = ok && lzexec_outval == expval;
+        ok = ok && ((lzexec_outflags ^ r.rflags) & (JSI_CF | JSI_ZF)) == 0;
+        ok = ok && ((lzexec_outflags | r.rflags) & (JSI_SF | JSI_OF | JSI_AF | JSI_PF)) == 0;
+        if (!ok)
+            rt_logf("isa exec MISMATCH spin site %s val 0x%llx: block=0x%llx flags=0x%llx vs emu=0x%llx flags=0x%llx",
+                    c->name, (unsigned long long)v,
+                    (unsigned long long)lzexec_outval, (unsigned long long)lzexec_outflags,
+                    (unsigned long long)expval, (unsigned long long)r.rflags);
+        CHECK(ok, "isa exec: spin block matches the emulator");
+    }
+}
+
+static void bench_unexpected(const OsFault *f) {
+    (void)f;
+    rt_logf("isa bench: unexpected fault while measuring; aborting");
+    exit(3);
+}
+static double bench_ms(void) {
+#ifdef _WIN32
+    LARGE_INTEGER fr, t; QueryPerformanceFrequency(&fr); QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * 1000.0 / (double)fr.QuadPart;
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+#endif
+}
+// JSTARS_BENCH_ISA=1: end-to-end cost of one LZCNT fault (a real UD2 trap through
+// the VEH/SIGILL handler) vs the inline block vs jsi_emulate, measured on this
+// machine. Sizes the "~0.5-1.3 cores at 100-130k faults/s" claim with a number.
+static void selftest_isa_bench(void) {
+    const char *e = getenv("JSTARS_BENCH_ISA");
+    if (!e || !*e) return;
+    static uint8_t page[4096] __attribute__((aligned(4096)));
+    static const uint8_t lz[] = {0xF3, 0x48, 0x0F, 0xBD, 0xC7}; // lzcnt rax,rdi
+    static const uint64_t VAL = 0x12345678abcdef01ull;
+    memset(page, 0x90, sizeof page);
+    uint8_t *p = page;
+    p = lz_movabs(p, 7, VAL); // movabs rdi,VAL (so the loop body needs no setup)
+    size_t site = (size_t)(p - page);
+    memcpy(p, lz, sizeof lz); p += sizeof lz;
+    *p++ = 0xC3; // ret
+    CHECK(jsi_patch_code_ex(page, sizeof page, 1, 1) == 1 && jsi_is_patched(page + site),
+          "isa bench: synthetic UD2 site is registered");
+    if (g_fail) return;
+    if (os_protect(page, sizeof page, OS_PROT_R | OS_PROT_X)) {
+        ++g_checks; ++g_fail;
+        rt_logf("SELFTEST FAIL: isa bench: code page not executable");
+        return;
+    }
+    os_set_isa_prehook(jsi_handle_fault);
+    os_install_fault_handler(bench_unexpected);
+    void (*fn)(void) = (void (*)(void))(uintptr_t)page;
+    for (int i = 0; i < 300; ++i) fn(); // warm up (first trap, page faults, branch)
+    double best = 1e18;
+    for (int r = 0; r < 3; ++r) {
+        double t0 = bench_ms();
+        for (int i = 0; i < 20000; ++i) fn();
+        double dt = bench_ms() - t0;
+        if (dt < best) best = dt;
+        rt_logf("isa bench: fault round %d: 20000 traps in %.1f ms", r, dt);
+    }
+    double ns = best * 1e6 / 20000.0;
+    rt_logf("isa bench: FAULT PATH = %.0f ns/trap (best of 3); at 100k/s that is %.2f cores, at 87k/s (game-29) %.2f",
+            ns, ns * 100000.0 / 1e9, ns * 87000.0 / 1e9);
+    // Inline block for the same bytes (built with SPIN cleared so this measures
+    // the plain block; the operator's value, if any, is restored afterwards).
+    char spin_save[64] = {0};
+    { const char *so = getenv("JSTARS_LZCNT_SPIN"); if (so) { size_t n = strlen(so); if (n > sizeof spin_save - 1) n = sizeof spin_save - 1; memcpy(spin_save, so, n); } }
+#ifdef _WIN32
+    _putenv("JSTARS_LZCNT_SPIN=");
+#else
+    unsetenv("JSTARS_LZCNT_SPIN");
+#endif
+    static uint8_t ibuild[256];
+    size_t olen = 0;
+    size_t nb = jsi_fast_build_lzcnt(ibuild, sizeof ibuild, (uint64_t)(uintptr_t)page,
+                                     lz, sizeof lz, (uint64_t)(uintptr_t)page + 0x1000, &olen);
+    if (spin_save[0]) {
+#ifdef _WIN32
+        static char back[80]; snprintf(back, sizeof back, "JSTARS_LZCNT_SPIN=%s", spin_save);
+        _putenv(back);
+#else
+        setenv("JSTARS_LZCNT_SPIN", spin_save, 1);
+#endif
+    }
+    CHECK(nb > 0 && olen == sizeof lz, "isa bench: inline block builds");
+    if (g_fail) return;
+    static uint8_t ipage[4096] __attribute__((aligned(4096)));
+    memset(ipage, 0x90, sizeof ipage);
+    uint8_t *q = ipage;
+    q = lz_movabs(q, 7, VAL);
+    memcpy(q, ibuild, nb - 5); q += nb - 5; // block without its final jmp
+    *q++ = 0xC3;
+    if (os_protect(ipage, sizeof ipage, OS_PROT_R | OS_PROT_X)) {
+        ++g_checks; ++g_fail;
+        rt_logf("SELFTEST FAIL: isa bench: inline page not executable");
+        return;
+    }
+    void (*inl)(void) = (void (*)(void))(uintptr_t)ipage;
+    for (int i = 0; i < 1000; ++i) inl();
+    best = 1e18;
+    for (int r = 0; r < 3; ++r) {
+        double t0 = bench_ms();
+        for (int i = 0; i < 200000; ++i) inl();
+        double dt = bench_ms() - t0;
+        if (dt < best) best = dt;
+    }
+    double ins = best * 1e6 / 200000.0;
+    rt_logf("isa bench: INLINE BLOCK = %.1f ns/site (best of 3); fault/inline ratio ~= %.0f", ins, ns / ins);
+    // Userspace emulation alone (no kernel/VEH transit).
+    {
+        JsiRegs r; size_t elen = 0; char mn[16] = {0};
+        double t0 = bench_ms();
+        for (int i = 0; i < 200000; ++i) {
+            r.rflags = 0x202;
+            for (int k = 0; k < 16; ++k) r.gpr[k] = LZCANARY;
+            r.gpr[7] = VAL;
+            jsi_emulate(lz, sizeof lz, &r, &elen, mn, sizeof mn);
+        }
+        double dt = bench_ms() - t0;
+        rt_logf("isa bench: jsi_emulate = %.1f ns/call; VEH/kernel transit ~= %.0f ns (fault minus emulate)",
+                dt * 1e6 / 200000.0, ns - dt * 1e6 / 200000.0);
+    }
 }
 
 int rt_selftest_host(const char* scratch_dir) {
@@ -374,13 +757,27 @@ int rt_selftest_host(const char* scratch_dir) {
         rt_audio_set_device_enabled(0); rt_audio_set_dump(wp);
         int h = F(int, "sceAudioOutOpen", (int, int, int, uint32_t, uint32_t, uint32_t))(0, 0, 0, 256, 48000, 5); // float 8ch, null sink
         float buf[256 * 8];
-        for (int i = 0; i < 256; ++i) { for (int j = 0; j < 8; ++j) buf[8 * i + j] = 0.0f; buf[8 * i] = 0.6f; buf[8 * i + 2] = 0.2f; buf[8 * i + 4] = 0.2f; buf[8 * i + 6] = 0.2f; } // downmix sum 0.6 + 3 * 0.707 * 0.2 = 1.024
+        for (int i = 0; i < 256; ++i) { for (int j = 0; j < 8; ++j) buf[8 * i + j] = 0.0f; buf[8 * i] = 0.9f; buf[8 * i + 2] = 0.3f; buf[8 * i + 4] = 0.3f; buf[8 * i + 6] = 0.3f; } // pre-limiter 0.7 * (0.9 + 3 * 0.707 * 0.3) = 1.076
         for (int k = 0; k < 2; ++k) F(int, "sceAudioOutOutput", (int, const void*))(h, buf);
         F(int, "sceAudioOutClose", (int))(h);
         rt_audio_set_dump("");
         FILE* wv = fopen(wf, "rb"); int16_t smp[4] = {0};
         if (wv) { fseek(wv, 44, SEEK_SET); fread(smp, 2, 4, wv); fclose(wv); }
-        CHECK(wv && smp[0] > 31000 && smp[0] < 32700, "audio limiter: a downmix sum of 1.024 is soft-limited to about 0.985 of full scale (a hard clip would give 32767)");
+        CHECK(wv && smp[0] > 31000 && smp[0] < 32700, "audio limiter: a downmix sum of 1.076 is soft-limited to about 0.994 of full scale (a hard clip would give 32767)");
+    }
+    // ---- audio: the LFE channel is folded at half level into both stereo sides (with the -3 dB downmix headroom) ----
+    {
+        char wp[4096], wf[4200]; snprintf(wp, sizeof wp, "%s/audio-lfe", scratch_dir); snprintf(wf, sizeof wf, "%s.port1.wav", wp);
+        rt_audio_set_device_enabled(0); rt_audio_set_dump(wp);
+        int h = F(int, "sceAudioOutOpen", (int, int, int, uint32_t, uint32_t, uint32_t))(0, 0, 0, 256, 48000, 5); // float 8ch, null sink
+        float buf[256 * 8];
+        for (int i = 0; i < 256; ++i) { for (int j = 0; j < 8; ++j) buf[8 * i + j] = 0.0f; buf[8 * i + 3] = 1.0f; } // LFE only: 0.7 * 0.5 * 1.0 = 0.35 per side
+        F(int, "sceAudioOutOutput", (int, const void*))(h, buf);
+        F(int, "sceAudioOutClose", (int))(h);
+        rt_audio_set_dump("");
+        FILE* wv = fopen(wf, "rb"); int16_t smp[4] = {0};
+        if (wv) { fseek(wv, 44, SEEK_SET); fread(smp, 2, 4, wv); fclose(wv); }
+        CHECK(wv && smp[0] > 11000 && smp[0] < 12000 && smp[1] > 11000 && smp[1] < 12000, "audio downmix: an LFE-only signal at 1.0 reaches both stereo channels at about 0.35 of full scale");
     }
     // ---- pad: scripted test input drives scePadReadState with the SDK layout ----
     {
@@ -1232,7 +1629,167 @@ int rt_selftest_host(const char* scratch_dir) {
                   "isa fast: site holds jmp rel32 to the start of the jit area");
             CHECK(image[0x20] == 0, "isa fast: unparseable site left untouched");
         }
+        // jsi_fast_build_lzcnt: LZCNT rax,rdi (F3 48 0F BD C7) -> wrap + test/bsr/xor block.
+        // Expected block (verified byte by byte against the Intel encoding):
+        //   lea rsp,[rsp-128] | test rdi,rdi | jz zero | bsr rax,rdi | xor rax,63 | jmp done
+        //   zero: mov eax,64 | or rax,0 | stc | done: pushfq | and [rsp],0x6B |
+        //   and [rsp+1],0xF7 | popfq (canonicalize undefined flags, now below the
+        //   red zone) | lea rsp,[rsp+128] | jmp site+len
+        {
+            static const uint8_t insn[] = {0xF3, 0x48, 0x0F, 0xBD, 0xC7};
+            static const uint8_t wrap[] = {0x48, 0x8D, 0xA4, 0x24, 0x80, 0xFF, 0xFF, 0xFF};
+            static const uint8_t head[] = {0x48, 0x85, 0xFF, 0x74, 0x0A, 0x48, 0x0F, 0xBD, 0xC7,
+                                           0x48, 0x83, 0xF0, 0x3F, 0xEB, 0x0A,
+                                           0xB8, 0x40, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC8, 0x00, 0xF9};
+            static const uint8_t canon[] = {0x9C, 0x80, 0x24, 0x24, 0x6B,
+                                            0x80, 0x64, 0x24, 0x01, 0xF7, 0x9D};
+            static const uint8_t restore[] = {0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00};
+            uint8_t out[256]; size_t len = 0;
+            size_t n = jsi_fast_build_lzcnt(out, sizeof out, 0x1000000u, insn, sizeof insn, 0x800000u, &len);
+            CHECK(n == sizeof wrap + sizeof head + sizeof canon + sizeof restore + 5 && len == 5, "isa fast: LZCNT r64 builds, original len 5");
+            CHECK(!memcmp(out, wrap, sizeof wrap), "isa fast: LZCNT block steps below the red zone first");
+            CHECK(!memcmp(out + sizeof wrap, head, sizeof head), "isa fast: LZCNT r64 block bytes are exact");
+            CHECK(!memcmp(out + sizeof wrap + sizeof head, canon, sizeof canon), "isa fast: LZCNT block canonicalizes undefined flags");
+            CHECK(!memcmp(out + sizeof wrap + sizeof head + sizeof canon, restore, sizeof restore), "isa fast: LZCNT block restores rsp before the jump");
+            int32_t rel = 0; memcpy(&rel, out + n - 4, 4);
+            CHECK(out[n - 5] == 0xE9 &&
+                  (int64_t)0x1000000u + (int64_t)n + (int64_t)rel == (int64_t)0x800005u,
+                  "isa fast: LZCNT block ends with jmp rel32 back to site+len");
+        }
+        // TZCNT r64 (F3 48 0F BC D6) builds too (bsf + test instead of bsr + xor).
+        {
+            static const uint8_t insn[] = {0xF3, 0x48, 0x0F, 0xBC, 0xD6};
+            uint8_t out[256]; size_t len = 0;
+            size_t n = jsi_fast_build_lzcnt(out, sizeof out, 0x1000000u, insn, sizeof insn, 0x800000u, &len);
+            CHECK(n > 0 && len == 5, "isa fast: TZCNT r64 builds");
+            CHECK(out[8] == 0x48 && out[9] == 0x85 && out[10] == 0xF6, "isa fast: TZCNT block tests rsi,rsi after the wrap");
+            CHECK(out[13] == 0x48 && out[14] == 0x0F && out[15] == 0xBC && out[16] == 0xD6, "isa fast: TZCNT block uses bsf rdx,rsi");
+        }
+        // 32-bit memory form (F3 0F BD 4B 10 = LZCNT ecx,[rbx+0x10]): mov load first.
+        {
+            static const uint8_t insn[] = {0xF3, 0x0F, 0xBD, 0x4B, 0x10};
+            uint8_t out[256]; size_t len = 0;
+            size_t n = jsi_fast_build_lzcnt(out, sizeof out, 0x1000000u, insn, sizeof insn, 0x800000u, &len);
+            CHECK(n > 0 && len == 5, "isa fast: LZCNT m32 builds");
+            CHECK(out[0] == 0x8B && out[1] == 0x4B && out[2] == 0x10, "isa fast: LZCNT mem form starts with the mov load");
+            CHECK(out[3] == 0x48 && out[4] == 0x8D, "isa fast: LZCNT mem form steps below the red zone after the load");
+        }
+        // Rejected LZCNT forms build nothing: 4-byte 32-bit register form (no room for jmp rel32),
+        // RIP-relative, tiny output buffer. 0x66-prefixed now builds (16-bit form, or 64-bit when
+        // REX.W wins).
+        {
+            static const uint8_t short4[] = {0xF3, 0x0F, 0xBD, 0xC8};
+            static const uint8_t rip[] = {0xF3, 0x48, 0x0F, 0xBD, 0x05, 0x78, 0x56, 0x34, 0x12};
+            static const uint8_t p66w[] = {0x66, 0xF3, 0x48, 0x0F, 0xBD, 0xC7};
+            static const uint8_t p66[] = {0x66, 0xF3, 0x0F, 0xBD, 0xC8};
+            static const uint8_t ok[] = {0xF3, 0x48, 0x0F, 0xBD, 0xC7};
+            uint8_t out[256]; size_t len = 0;
+            CHECK(jsi_fast_build_lzcnt(out, sizeof out, 0x1000000u, short4, sizeof short4, 0x800000u, &len) == 0, "isa fast: 4-byte LZCNT rejected (no room for jmp)");
+            CHECK(jsi_fast_build_lzcnt(out, sizeof out, 0x1000000u, rip, sizeof rip, 0x800000u, &len) == 0, "isa fast: RIP-relative LZCNT rejected");
+            len = 0;
+            CHECK(jsi_fast_build_lzcnt(out, sizeof out, 0x1000000u, p66w, sizeof p66w, 0x800000u, &len) > 0 && len == 6, "isa fast: 0x66 + REX.W builds as 64-bit (W wins)");
+            len = 0;
+            CHECK(jsi_fast_build_lzcnt(out, sizeof out, 0x1000000u, p66, sizeof p66, 0x800000u, &len) > 0 && len == 5, "isa fast: 0x66 LZCNT builds as 16-bit");
+            CHECK(out[0] == 0x48 && out[1] == 0x8D, "isa fast: 16-bit block steps below the red zone first");
+            CHECK(out[8] == 0x66 && out[9] == 0x40 && out[10] == 0x85, "isa fast: 16-bit block runs a 66-prefixed test");
+            CHECK(jsi_fast_build_lzcnt(out, 8, 0x1000000u, ok, sizeof ok, 0x800000u, &len) == 0, "isa fast: tiny output buffer rejected");
+        }
+        // rsp as a destination is rejected (the load would move the stack pointer);
+        // rsp as a register source still builds (test rsp,rsp is harmless).
+        {
+            static const uint8_t rspd[] = {0xF3, 0x48, 0x0F, 0xBD, 0xE0}; // dst = rsp
+            static const uint8_t rsps[] = {0xF3, 0x48, 0x0F, 0xBD, 0xC4}; // src = rsp
+            uint8_t out[256]; size_t len = 0;
+            CHECK(jsi_fast_build_lzcnt(out, sizeof out, 0x1000000u, rspd, sizeof rspd, 0x800000u, &len) == 0, "isa fast: rsp destination rejected");
+            len = 0;
+            CHECK(jsi_fast_build_lzcnt(out, sizeof out, 0x1000000u, rsps, sizeof rsps, 0x800000u, &len) > 0 && len == 5, "isa fast: rsp register source builds");
+        }
+        // JSTARS_LZCNT_SPIN: same block plus a dec/jnz delay loop on a scratch
+        // register that is neither source nor destination.
+        {
+            static const uint8_t insn[] = {0xF3, 0x48, 0x0F, 0xBD, 0xC7}; // lzcnt rax,rdi: S=7, D=0
+            static const uint8_t loop[] = {0x51,                               // push rcx (first candidate outside {S,D})
+                                           0xB9, 0xE8, 0x03, 0x00, 0x00,       // mov ecx,1000
+                                           0x40, 0xFF, 0xC9,                   // dec ecx
+                                           0x75, 0xFB,                         // jnz loop (-5: dec is 3 B + jnz is 2 B)
+                                           0x59};                             // pop rcx
+            uint8_t out[256]; size_t len = 0;
+#ifdef _WIN32
+            _putenv("JSTARS_LZCNT_SPIN=1000");
+#else
+            setenv("JSTARS_LZCNT_SPIN", "1000", 1);
+#endif
+            size_t n = jsi_fast_build_lzcnt(out, sizeof out, 0x1000000u, insn, sizeof insn, 0x800000u, &len);
+#ifdef _WIN32
+            _putenv("JSTARS_LZCNT_SPIN=");
+#else
+            unsetenv("JSTARS_LZCNT_SPIN");
+#endif
+            CHECK(n > 0 && len == 5, "isa fast: spin build succeeds");
+            // Both leas need a SIB byte (rsp base) + disp32: 8 bytes each, not 7.
+            CHECK(n == 8 + sizeof loop + 25 + 11 + 8 + 5, "isa fast: spin block length is wrap+loop+body+canon+restore+jmp");
+            CHECK(!memcmp(out + 8, loop, sizeof loop), "isa fast: spin loop preserves a non-S/D scratch");
+            // S == rcx picks the next candidate (rdx): lzcnt rax,rcx is S=1, D=0.
+            {
+                static const uint8_t insn2[] = {0xF3, 0x48, 0x0F, 0xBD, 0xC1};
+                static const uint8_t loop2[] = {0x52, 0xBA, 0xE8, 0x03, 0x00, 0x00, 0x40, 0xFF, 0xCA, 0x75, 0xFB, 0x5A};
+                uint8_t out2[256]; size_t len2 = 0;
+#ifdef _WIN32
+                _putenv("JSTARS_LZCNT_SPIN=1000");
+#else
+                setenv("JSTARS_LZCNT_SPIN", "1000", 1);
+#endif
+                size_t n2 = jsi_fast_build_lzcnt(out2, sizeof out2, 0x1000000u, insn2, sizeof insn2, 0x800000u, &len2);
+#ifdef _WIN32
+                _putenv("JSTARS_LZCNT_SPIN=");
+#else
+                unsetenv("JSTARS_LZCNT_SPIN");
+#endif
+                CHECK(n2 > 0 && len2 == 5, "isa fast: spin build with S==rcx succeeds");
+                CHECK(!memcmp(out2 + 8, loop2, sizeof loop2), "isa fast: spin loop avoids S when S==rcx");
+            }
+        }
+        // jsi_fast_patch_lzcnt_ex on a synthetic image: LZCNT+TZCNT rewritten, junk untouched.
+        {
+            uint8_t image[64]; memset(image, 0x90, sizeof image); // NOP sled: decodes to nothing claimed
+            static const uint8_t lz[] = {0xF3, 0x48, 0x0F, 0xBD, 0xC7};
+            static const uint8_t tz[] = {0xF3, 0x48, 0x0F, 0xBC, 0xD0};
+            static const uint8_t short4[] = {0xF3, 0x0F, 0xBD, 0xC8};
+            memcpy(image + 0x10, lz, sizeof lz);
+            memcpy(image + 0x20, tz, sizeof tz);
+            memcpy(image + 0x30, short4, sizeof short4);
+            uint8_t jit[512]; memset(jit, 0xCC, sizeof jit);
+            size_t n = jsi_fast_patch_lzcnt_ex(image, sizeof image, jit, sizeof jit, 1, 1);
+            int32_t rel = 0; memcpy(&rel, image + 0x11, 4);
+            CHECK(n == 2, "isa fast: two of three synthetic LZCNT/TZCNT sites rewritten");
+            CHECK(image[0x10] == 0xE9 &&
+                  (uint64_t)(uintptr_t)(image + 0x10) + 5 + (uint64_t)(int64_t)rel == (uint64_t)(uintptr_t)jit,
+                  "isa fast: synthetic site holds jmp rel32 to the start of the jit area");
+            CHECK(image[0x20] == 0xE9, "isa fast: TZCNT site rewritten too");
+            CHECK(image[0x30] == 0xF3, "isa fast: 4-byte form left for the UD2 path");
+        }
+        // Prefix backwalk at the scanner level: a legacy prefix before F3 belongs to the
+        // instruction (true start), so 66 F3 ... patches from the prefix; a bare 4-byte
+        // form with no prefix byte stays on the fault path.
+        {
+            uint8_t image[64]; memset(image, 0x90, sizeof image);
+            static const uint8_t lz16[] = {0x66, 0xF3, 0x0F, 0xBD, 0xC8}; // lzcnt cx,ax
+            static const uint8_t short4[] = {0xF3, 0x0F, 0xBD, 0xC8};
+            memcpy(image + 0x10, lz16, sizeof lz16);   // true start 0x10, F3 at 0x11
+            memcpy(image + 0x20, short4, sizeof short4);
+            uint8_t jit[512]; memset(jit, 0xCC, sizeof jit);
+            size_t n = jsi_fast_patch_lzcnt_ex(image, sizeof image, jit, sizeof jit, 1, 1);
+            int32_t rel = 0; memcpy(&rel, image + 0x11, 4);
+            CHECK(n == 1, "isa fast: 16-bit LZCNT via backwalk rewritten, plain 4-byte left alone");
+            CHECK(image[0x10] == 0xE9 &&
+                  (uint64_t)(uintptr_t)(image + 0x10) + 5 + (uint64_t)(int64_t)rel == (uint64_t)(uintptr_t)jit,
+                  "isa fast: backwalked site holds jmp rel32 at the true start");
+            CHECK(image[0x20] == 0xF3, "isa fast: 4-byte form left for the UD2 path");
+        }
     }
+    selftest_lzcnt_exec(); // game-26: execute the 41 real inline blocks vs the emulator
+    selftest_lzcnt_spin_exec(); // spin-delay variant of site 0x47d819 vs the emulator
+    selftest_isa_bench(); // JSTARS_BENCH_ISA=1: end-to-end ns/fault microbenchmark
     rt_logf("selftest-host: %d checks, %d failed", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

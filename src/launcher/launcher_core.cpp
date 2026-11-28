@@ -150,6 +150,7 @@ Settings load_settings(const fs::path& file, std::vector<std::string>* notes) {
         else if (k == "upnp") ok = parse_bool(v, s.upnp);
         else if (k == "lobby_peers") s.lobby_peers = sanitize_lobby_peers(v);
         else if (k == "frame_rate") { int r = 0; ok = parse_int(v, 30, 60, r) && (r == 30 || r == 60); if (ok) s.frame_rate = r; }
+        else if (k == "frame_rate_auto") ok = parse_bool(v, s.frame_rate_auto);
         else if (k == "fullscreen") ok = parse_bool(v, s.fullscreen);
         else if (k == "widescreen") ok = parse_bool(v, s.widescreen);
         else if (k == "match_refresh") ok = parse_bool(v, s.match_refresh);
@@ -173,6 +174,7 @@ void save_settings(const fs::path& file, const Settings& s) {
       << "upnp=" << (s.upnp ? 1 : 0) << "\n"
       << "lobby_peers=" << sanitize_lobby_peers(s.lobby_peers) << "\n"
       << "frame_rate=" << s.frame_rate << "\n"
+      << "frame_rate_auto=" << (s.frame_rate_auto ? 1 : 0) << "\n"
       << "fullscreen=" << (s.fullscreen ? 1 : 0) << "\n"
       << "widescreen=" << (s.widescreen ? 1 : 0) << "\n"
       << "match_refresh=" << (s.match_refresh ? 1 : 0) << "\n"
@@ -485,7 +487,7 @@ std::string diagnostic_settings_json(const Settings& s) {
       << ", \"keyboard\": " << (s.keyboard ? "true" : "false")
       << ", \"confirm_button\": \"" << (s.confirm_button == "circle" ? "circle" : "cross")
       << "\", \"online\": " << (s.online ? "true" : "false")
-      << ", \"frame_rate\": " << s.frame_rate
+      << ", \"frame_rate\": " << (s.frame_rate_auto ? "\"auto\"" : std::to_string(s.frame_rate))
       << ", \"fullscreen\": " << (s.fullscreen ? "true" : "false")
       << ", \"match_refresh\": " << (s.match_refresh ? "true" : "false")
       << ", \"fsr\": " << (s.fsr ? "true" : "false")

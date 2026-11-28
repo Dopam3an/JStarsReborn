@@ -64,6 +64,8 @@ typedef struct {
     float* stereo;               // len * 2 conversion buffer
     double sumsq; float peak, raw_peak, dm_peak; uint64_t metered_frames, total_frames, silent_buffers, limited;
     uint64_t last_report_ms;
+    uint64_t last_submit_ms;   // P4: submit cadence tracking (producer-side gaps, not device underruns)
+    uint64_t max_gap_ms, gap_overs; // max gap in the window; submits arriving later than 1.5x the nominal period
     FILE* wav; uint64_t wav_frames; float last_pk;   // --dump-audio: stereo S16 capture of what the game submitted on this port (starts at its first non-silent buffer)
 } AoPort;
 static AoPort ao[8];
@@ -148,9 +150,11 @@ static void ao_convert(AoPort* p, const void* buf) {
         float l, r;
         if (c == 1) { l = r = f[0]; }
         else if (c == 2) { l = f[0]; r = f[1]; }
-        else { // 8 channels: front L/R, centre, LFE, then four surround channels in console order (L, R pairs); LFE is dropped
-            l = f[0] + k * f[2] + k * f[4] + k * f[6];
-            r = f[1] + k * f[2] + k * f[5] + k * f[7];
+        else { // 8 channels: front L/R, centre, LFE, then four surround channels in console order (L, R pairs).
+            // The downmix folds the LFE at half level into both sides and applies -3 dB of headroom (cinema-style) so the
+            // soft limiter below only catches true peaks instead of working constantly on loud passages.
+            l = 0.7f * (f[0] + k * f[2] + k * f[4] + k * f[6] + 0.5f * f[3]);
+            r = 0.7f * (f[1] + k * f[2] + k * f[5] + k * f[7] + 0.5f * f[3]);
         }
         // The 7.1 -> stereo sum can exceed full scale (observed peak 1.04 in the first battle, run bd7ec2). Samples above 0.9 are
         // soft-limited (tanh knee, asymptote 1.0) instead of being hard-clipped by the device or the WAV writer; the pre-limiter
@@ -171,14 +175,26 @@ static void ao_meter(int handle, AoPort* p) {
     p->last_pk = pk;
     if (pk < 1e-5f) p->silent_buffers++;
     uint64_t now = mono_ms();
+    // P4: submit cadence. A gap far above the nominal buffer period means the game itself delivered late
+    // (stall upstream of our ring); that never counts as an underrun but sounds like one downstream.
+    if (p->last_submit_ms) {
+        uint64_t gap = now - p->last_submit_ms, nominal = (uint64_t)p->len * 1000 / (p->freq ? p->freq : 48000);
+        if (gap > p->max_gap_ms) p->max_gap_ms = gap;
+        if (gap > nominal + nominal / 2 + 2) p->gap_overs++;
+    }
+    p->last_submit_ms = now;
     if (!p->last_report_ms) p->last_report_ms = now;
     if (now - p->last_report_ms >= 5000) {
         OsAudioStats st; os_audio_stats(&st);
-        rt_logf("audio port %d: last %.1f s submitted by the game: peak %.4f (any input channel %.4f; downmix before limiter %.4f, %llu samples soft-limited), rms %.5f (%llu frames total, %llu silent buffers of the last window)%s; device: %llu frames submitted, %llu rendered, %llu underruns, feed thread %s",
+        rt_logf("audio port %d: last %.1f s submitted by the game: peak %.4f (any input channel %.4f; downmix before limiter %.4f, %llu samples soft-limited), rms %.5f (%llu frames total, %llu silent buffers of the last window)%s; submit cadence: max gap %llums, %llu late (>1.5x nominal); device: %llu frames submitted, %llu rendered, %llu underruns, %llu write-waits, %llu refills, ring high-water %llu, feed thread %s",
                 handle, (double)p->metered_frames / p->freq, (double)p->peak, (double)p->raw_peak, (double)p->dm_peak, (unsigned long long)p->limited, p->metered_frames ? sqrt(p->sumsq / (2.0 * (double)p->metered_frames)) : 0.0,
                 (unsigned long long)p->total_frames, (unsigned long long)p->silent_buffers, p->host_port >= 0 ? "" : " [null sink]",
-                (unsigned long long)st.frames_submitted, (unsigned long long)st.frames_rendered, (unsigned long long)st.underruns, st.realtime == 2 ? "MMCSS Pro Audio" : st.realtime == 1 ? "time-critical" : "normal priority");
+                (unsigned long long)p->max_gap_ms, (unsigned long long)p->gap_overs,
+                (unsigned long long)st.frames_submitted, (unsigned long long)st.frames_rendered, (unsigned long long)st.underruns,
+                (unsigned long long)st.write_waits, (unsigned long long)st.refill_entries, (unsigned long long)st.max_fill,
+                st.realtime == 2 ? "MMCSS Pro Audio" : st.realtime == 1 ? "time-critical" : "normal priority");
         p->sumsq = 0; p->peak = 0; p->raw_peak = 0; p->dm_peak = 0; p->limited = 0; p->metered_frames = 0; p->silent_buffers = 0; p->last_report_ms = now;
+        p->max_gap_ms = 0; p->gap_overs = 0;
         wav_finish(p);
     }
 }

@@ -40,6 +40,17 @@ void os_set_fault_prehook(int (*hook)(const OsFault*));
 // MOVBE/BMI1 in place and resuming. Separate from the GPU page-fault hook so the two never overwrite
 // each other; both are tried by the VEH/signal handler.
 void os_set_isa_prehook(int (*hook)(const OsFault*));
+// Execution breakpoint for the reviewer hunt (INT3 at a guest RVA, global
+// oneshot): registers with the VEH handler, which logs the first hit with
+// registers and continues over the restored byte. No-op on Linux.
+void os_codebp_add(uintptr_t host_addr);
+// VEH fixup for the 0x222f5 husk (reviewer, no trampoline): when a read fault
+// fires at a registered image RVA with rcx==0 and fault address < 0x1000,
+// rcx is pointed at a static 64 KiB zero page and execution continues, so the
+// faulting instruction re-runs adding zeros. Opt-in via JSTARS_NULLFIX, tied
+// to JSTARS_LZCNT_FASTPATH; the sister site 0x22320 is armed by default too
+// (diagnostic: further husk derefs may fire right after). No-op on Linux.
+void os_nullfix_set_base(uintptr_t image_base);
 // Copies up to len bytes; stops at the first unreadable page. Returns the bytes copied.
 size_t os_safe_read(void* dst, const void* src, size_t len);
 // Safe write counterpart (WriteProcessMemory / process_vm_writev on the current process).
@@ -110,6 +121,9 @@ typedef struct {
     uint64_t frames_submitted;   // stereo frames accepted from all ports
     uint64_t frames_rendered;    // frames the device callback has mixed and handed to the device
     uint64_t underruns;          // device callbacks that needed more frames from an active port than it had queued
+    uint64_t write_waits;        // producer calls that blocked on a full port ring (game paced by the device)
+    uint64_t refill_entries;     // times an active port re-entered the PREROLL refill wait after running dry
+    uint64_t max_fill;           // high-water mark of queued frames in any port ring
     int ports_open;
     int realtime;                // device feed thread: 2 MMCSS "Pro Audio", 1 time-critical priority, 0 normal
 } OsAudioStats;

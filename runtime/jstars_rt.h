@@ -82,6 +82,8 @@ int rt_input_load_script(const char* path);      // --pad-script: timed automate
 void rt_input_set_none(int on);                 // --pad-none
 void rt_input_set_keyboard(int enabled);        // --no-keyboard clears it
 void rt_input_set_focus_hook(int (*fn)(void));  // reports whether the game window has keyboard focus (GPU builds)
+uint32_t rt_gate_vacc(void); // visual-gate accumulator (loader): 0x0/0x8000 phases, or 0xFFFFFFFF when the gate is off
+uint32_t rt_gate_vinc(void);  // live gate increment (loader): predicts the tick outcome with VACC, or 0xFFFFFFFF
 void rt_sample_threads(void);                 // diagnostics: log where every guest thread is (--sample-threads)
 void rt_thunk_set_counting(int on);           // --count-imports: count every import call (slower)
 void rt_thunk_report(void);                     // log the imports called most since the previous report

@@ -36,11 +36,22 @@ applies, in this order, and the log names the source whenever it changes:
   were logged; the game's own flows answered them (title left, save data created at 220 s, menus, a Free Battle played to
   its result screen). Session 20261101-150628 started with the controller already connected. **The owner's verdict on how
   it plays is pending**; this project does not claim it.
-* Keyboard (0.4.0): presses reach the runtime (`pad: live input buttons -> CROSS` with `input source is now keyboard`), and
-  short taps are latched so a tap between two game frames is still seen. In the two attempts at the title screen the game
+* Keyboard (0.4.0+tap-hold): presses reach the runtime (`pad: live input buttons -> CROSS` with `input source is now keyboard`), and
+  short taps are latched so a tap between two game frames is still seen. Additionally, live sources keep a
+  released tap reported for 35 ms, because the 60 fps visual gate halves the rate at which menus consume
+  input and taps sampled on a skipped round could otherwise vanish (movement levels always worked; menu
+  selection edges died). The log also shows pad reads/s every ~10 s. In the two attempts at the title screen the game
   did not leave the title; controller presses in non-accepting title phases were ignored the same way (session
   20261101-150628, 52-57 s), so this is not shown to be a keyboard problem, but **keyboard play has not been seen to work
   end to end**. When an XInput controller is connected, it is the only source and the keyboard is ignored.
 * Live input reaches the game only while its window is in the foreground; on focus loss the pad reports a neutral state
   (logged as `pad: game window lost focus: input held neutral`), and on focus gain earlier key presses are discarded.
 * Motion sensors, touchpad coordinates and orientation are neutral (the game does not import them).
+* Phase-align (JSTARS_PAD_ALIGN=1|0|off; default 1, the fix): the menu computes its input edge per engine tick
+  but its body only runs on the gated visual ticks, so an edge born on a skipped tick vanishes (taps land ~50/50 by phase).
+  The runtime predicts each tick's gate outcome (fires iff VACC+VINCR >= 65536, both read live) and only changes the
+  reported pad state on predicted-fire polls, freezing it on the rest — every tap then produces exactly one edge, always
+  on a live tick. This holds for static 32768 and for steered increments (--frame-rate auto) alike. Variant 0 delivers
+  the inverse (diagnostic: ~0%); off keeps the old behaviour. Anything unexpected (gate off, stuck phase, >120 ms frozen)
+  fails open. The log shows the mode plus one "gate readable" line once engaged. Windows: set the variable in the same
+  console before the exe (default needs nothing: unset = variant 1).

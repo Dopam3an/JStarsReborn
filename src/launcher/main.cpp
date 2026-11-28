@@ -59,7 +59,7 @@ enum Id {
     IdPlay = 200, IdStop, IdCancelPrep, IdOpenSessionLogs, IdPrepProgress, IdStatus, IdLastHead, IdLastDetail, IdPrepStep, IdPlayHint,
     IdFolderEdit = 300, IdBrowse, IdRecheck, IdFolderDetails, IdPrepState, IdPrepareNow, IdFolderNote, IdFolderLabel,
     IdWindowSize = 400, IdSound, IdVolume, IdVolumeLabel, IdKeyboard, IdConfirm, IdPlayerName, IdSettingsNote, IdLblWindow, IdLblVolume,
-    IdLblConfirm, IdLblName, IdFrameRate60, IdFullscreen, IdWidescreen, IdMatchRefresh, IdFsr,
+    IdLblConfirm, IdLblName, IdFrameRate60, IdFrameRateAuto, IdFullscreen, IdWidescreen, IdMatchRefresh, IdFsr,
     IdOnline = 450, IdOnlineIntro, IdUpnp, IdLblMyCode, IdMyCode, IdFindCode, IdCopyCode, IdLblPeers, IdLobbyPeers, IdOnlineStatus, IdOnlineNote,
     IdControlsList = 500, IdControlsNote,
     IdSavesInfo = 550, IdSaveImportFile, IdSaveImportFolder, IdSaveUnlock, IdSaveBackupList, IdSaveRestore, IdSaveOpenBackups, IdSavesStatus, IdSavesNote,
@@ -286,6 +286,7 @@ void layout() {
         place(IdLblVolume, x0, sy + S(4), lw, S(24)); place(IdVolume, fx, sy, S(260), S(32)); place(IdVolumeLabel, fx + S(268), sy + S(4), S(60), S(24)); sy += S(48);
         place(IdKeyboard, x0, sy, cw, S(26)); sy += S(42);
         place(IdFrameRate60, x0, sy, cw, S(26)); sy += S(34);
+     place(IdFrameRateAuto, x0, sy, cw, S(26)); sy += S(34);
         place(IdFullscreen, x0, sy, cw, S(26)); sy += S(34);
         place(IdMatchRefresh, x0 + S(24), sy, cw - S(24), S(26)); sy += S(34);
         place(IdWidescreen, x0, sy, cw, S(26)); sy += S(34);
@@ -664,7 +665,8 @@ void launch_game() {
     if (g.settings.sound) cmd += L" --volume " + std::to_wstring(g.settings.volume);
     else cmd += L" --no-audio";
     if (!g.settings.keyboard) cmd += L" --no-keyboard";
-    if (g.settings.frame_rate == 60) cmd += L" --frame-rate 60"; // experimental; the runtime checks the game build first
+    if (g.settings.frame_rate_auto) cmd += L" --frame-rate auto"; // experimental; the runtime checks the game build first
+    else if (g.settings.frame_rate == 60) cmd += L" --frame-rate 60"; // experimental; the runtime checks the game build first
     // Shaders and pipelines compiled in earlier sessions are rebuilt at start instead of in the middle of a battle.
     cmd += L" --shader-cache " + quote_arg((g.data_root / "shader-cache").wstring());
     if (g.settings.fsr) cmd += L" --fsr";
@@ -1100,6 +1102,7 @@ void build_controls() {
     add(PageSettings, L"STATIC", L"", SS_LEFT, IdVolumeLabel);
     add(PageSettings, L"BUTTON", L"Use the keyboard as a controller when no controller is connected", BS_AUTOCHECKBOX | WS_TABSTOP, IdKeyboard);
     add(PageSettings, L"BUTTON", L"60 fps (experimental: battle speed is correct; some animations may still be off)", BS_AUTOCHECKBOX | WS_TABSTOP, IdFrameRate60);
+    add(PageSettings, L"BUTTON", L"Auto fps (experimental: the engine rate follows the measured fps; timers may warp when the fps changes)", BS_AUTOCHECKBOX | WS_TABSTOP, IdFrameRateAuto);
     add(PageSettings, L"BUTTON", L"Fullscreen (borderless; Alt+Enter or F11 switches in game)", BS_AUTOCHECKBOX | WS_TABSTOP, IdFullscreen);
     add(PageSettings, L"BUTTON", L"Smooth pacing: in fullscreen, run the monitor at 120 Hz if its refresh rate is not a multiple of 60", BS_AUTOCHECKBOX | WS_TABSTOP, IdMatchRefresh);
     add(PageSettings, L"BUTTON", L"AMD FSR 1 upscaling: sharper picture (the game renders at 1280x720 and is scaled to your window)", BS_AUTOCHECKBOX | WS_TABSTOP, IdFsr);
@@ -1230,6 +1233,7 @@ void load_settings_into_ui() {
     enable(IdVolume, g.settings.sound);
     SendMessageW(ctl(IdKeyboard), BM_SETCHECK, g.settings.keyboard ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(ctl(IdFrameRate60), BM_SETCHECK, g.settings.frame_rate == 60 ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(ctl(IdFrameRateAuto), BM_SETCHECK, g.settings.frame_rate_auto ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(ctl(IdFullscreen), BM_SETCHECK, g.settings.fullscreen ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(ctl(IdMatchRefresh), BM_SETCHECK, g.settings.match_refresh ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(ctl(IdFsr), BM_SETCHECK, g.settings.fsr ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1515,6 +1519,18 @@ void on_command(int id, int code) {
         break;
     case IdFrameRate60:
         g.settings.frame_rate = SendMessageW(ctl(IdFrameRate60), BM_GETCHECK, 0, 0) == BST_CHECKED ? 60 : 30;
+        if (g.settings.frame_rate == 60 && SendMessageW(ctl(IdFrameRateAuto), BM_GETCHECK, 0, 0) == BST_CHECKED) {
+            SendMessageW(ctl(IdFrameRateAuto), BM_SETCHECK, BST_UNCHECKED, 0);
+            g.settings.frame_rate_auto = false;
+        }
+        save_settings_now();
+        break;
+    case IdFrameRateAuto:
+        g.settings.frame_rate_auto = SendMessageW(ctl(IdFrameRateAuto), BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (g.settings.frame_rate_auto && SendMessageW(ctl(IdFrameRate60), BM_GETCHECK, 0, 0) == BST_CHECKED) {
+            SendMessageW(ctl(IdFrameRate60), BM_SETCHECK, BST_UNCHECKED, 0);
+            g.settings.frame_rate = 30;
+        }
         save_settings_now();
         break;
     case IdFullscreen:

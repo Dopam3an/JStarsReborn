@@ -27,7 +27,7 @@ int jsi_missing_fatal(JsiCpuWords w, char *out, size_t n);
 void jsi_log_startup(void);
 
 typedef struct { uint64_t rflags; uint64_t gpr[16]; } JsiRegs; // x86 numbering; gpr[4] = rsp
-enum { JSI_CF = 1u << 0, JSI_ZF = 1u << 6, JSI_SF = 1u << 7, JSI_OF = 1u << 11 };
+enum { JSI_CF = 1u << 0, JSI_PF = 1u << 2, JSI_AF = 1u << 4, JSI_ZF = 1u << 6, JSI_SF = 1u << 7, JSI_OF = 1u << 11 };
 
 // Emulate one instruction at ip (up to avail bytes, at least 15 when possible).
 // Returns 1 when emulated (*out_len = instruction length), 0 when it is not a
@@ -61,3 +61,26 @@ size_t jsi_fast_build(uint8_t *out, size_t cap, uint64_t out_addr, const uint8_t
                       uint64_t site_addr, size_t *len_out);
 size_t jsi_fast_patch(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap,
                       const uint32_t *sites, size_t nsites);
+
+// LZCNT/TZCNT fast path (see jstars_isa.c): rewrites every LZCNT/TZCNT instruction the builder
+// handles into a jump to inline code in `jit` (same memory rules as above). Call BEFORE
+// jsi_patch_code() — it needs the original bytes (afterwards the sites hold UD2) — for the same
+// exact build only. No-op on CPUs that have the sets or when JSTARS_NO_LZCNT_PATCH is set.
+size_t jsi_fast_patch_lzcnt(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap);
+size_t jsi_fast_patch_lzcnt_ex(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap,
+                               int need_lz, int need_tz); // forced, for tests
+// Append-only variant for deferred arming (writes into jit+used_in, never
+// clobbers boot-time blocks): same scan, returns sites patched. live=1 is the
+// deferred path (game running): each site's own page(s) are RWX'd only if
+// executable, the jmp is written tail-first/E9-last, and the page is restored.
+size_t jsi_fast_patch_lzcnt_append(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap,
+                                   size_t used_in, int need_lz, int need_tz, size_t *used_out, int live);
+// Deferred activation, automatic by default since v15.3 (A/B 291: +19% fps,
+// 0 crashes): with no env set, boot stays parked (UD2 + fault path, with the
+// fast selection RECORDED while raw) and a thread live-patches the recorded
+// list at the first compute dispatch (150 s backstop). JSTARS_FAST_DEFER=0
+// disables it (parked). Still Windows-only; no-op on Linux.
+void jsi_fast_defer_init(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap);
+// Lower level, used by the tests: builds one replacement block.
+size_t jsi_fast_build_lzcnt(uint8_t *out, size_t cap, uint64_t out_addr, const uint8_t *insn, size_t avail,
+                             uint64_t site_addr, size_t *len_out);

@@ -69,7 +69,11 @@ static void* render_thread(void* unused) {
                 out[i * 2] += pt->buf[r * 2]; out[i * 2 + 1] += pt->buf[r * 2 + 1];
             }
             pt->rd = (pt->rd + take) % RING; pt->count -= take;
-            if (take < n && feeding) { g_stats.underruns++; pt->refilling = 1; } // an active port had too little queued
+            if (take < n && feeding) {
+                g_stats.underruns++;
+                if (!pt->refilling) g_stats.refill_entries++; // new dry spell, not a continuation
+                pt->refilling = 1; // an active port had too little queued
+            }
         }
         g_stats.frames_rendered += n;
         pthread_cond_broadcast(&g_space);
@@ -138,12 +142,14 @@ void os_audio_port_free(int port) {
 int os_audio_port_write(int port, const float* stereo, unsigned frames) {
     if (port < 0 || port >= PORTS || g_state <= 0) return -1;
     unsigned done = 0;
+    int waited = 0;
     pthread_mutex_lock(&g_mu);
     while (done < frames) {
         Port* pt = &g_port[port];
         if (!pt->used) { pthread_mutex_unlock(&g_mu); return -1; }
         unsigned room = RING - pt->count;
         if (!room) {
+            waited = 1;
             struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 50 * 1000000; if (ts.tv_nsec >= 1000000000) { ts.tv_nsec -= 1000000000; ts.tv_sec++; }
             pthread_cond_timedwait(&g_space, &g_mu, &ts);
             continue;
@@ -155,8 +161,10 @@ int os_audio_port_write(int port, const float* stereo, unsigned frames) {
         }
         pt->wr = (pt->wr + n) % RING; pt->count += n; done += n;
         pt->last_data_ms = GetTickCount64();
+        if (pt->count > g_stats.max_fill) g_stats.max_fill = pt->count;
         g_stats.frames_submitted += n;
     }
+    if (waited) g_stats.write_waits++; // the game outran the device here: producer-side pacing event
     pthread_mutex_unlock(&g_mu);
     return (int)frames;
 }

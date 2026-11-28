@@ -155,3 +155,129 @@ transitions. Validate input responsiveness and sound separately. The completed
 scripted match establishes basic stability and timer behavior, not full parity.
 FSR frame generation, arbitrary unlocked rates and online determinism are
 separate unfinished work.
+
+## Auto fps (reduced steering), 2026-11-27 (experimental, unvalidated in hardware)
+
+`--frame-rate auto` (launcher: "Auto fps" checkbox next to "60 fps") boots the
+same 60 calibration and then steers it live toward the measured speed. A sampler
+thread reads the flip-driven master tick `[0x8226bc]` and the engine-tick
+callback counter `[0x81a1f8]` 4x a second, smooths both (EMA 0.4, fast
+attack 0.7 on jumps > 8/s, snap on jumps > 15/s confirmed in 2 consecutive
+samples), and steers ONLY:
+
+- the visual-gate increment (`VINCR = 65536*30/engine-ticks/s`, fractional
+  accumulator, same cave), so the gated updater still fires 30/s at any tick
+  rate >= 30;
+- the six known time-base literals as FRACTIONS of the measured rate
+  (`1/60` battle/playback clock -> `1/ec`, five `30.0` fades -> `ec`): no
+  59/60 flap and no staircase on transitions, just a smooth ramp. The integer
+  R in the log is display only.
+
+The engine-rate storage (float/int `0x7A88C0/4`) is NEVER rewritten live:
+unknown consumers may cache it or divide by it, and the static hunt says we
+have no inventory of them (second opinion P2). Below ~30 ticks/s the gate
+cannot compensate (increment saturates at 65536 = every tick), so the gate
+saturates (updater = tick rate) and the literals follow the real rate down:
+heavy scenes slow down uniformly instead of mixing speeds (clamped at 20);
+pause/loading stalls hold the calibration — including engine-only stalls
+(ticks < 20/s while flips keep going = loading, not a rate), with a ~20 s
+bound so a genuinely sustained sub-20 rate is still followed. On stall entry
+the calibration rolls back 4 samples (the falling samples already drag the
+EMA/literals before the threshold trips); the first post-stall sample is
+discarded (it straddles the transition) and a jump > 15/s applies on the 2nd
+consecutive jumped sample. Fade literals rewrite behind a 1.5 % deadband
+(durations are captured at fade start, so jitter must not rewrite them
+mid-fade); snap always writes. VINCR is rewritten only when it changes.
+Only aligned data words are written after boot; no code is patched live,
+and every change is logged (`dyn-rate:` lines: flips/s, engine-ticks/s,
+increment, literals). Steering starts only after the game publishes 60/60.0f
+itself. `JSTARS_NO_VGATE=1` disables the gate and the sampler (static 60
+without gate). The pad phase-align (default on) predicts each tick's gate
+outcome from live VACC+VINCR, so menu edges land on live ticks for steered
+increments too, not just static 32768.
+
+game-23 settled the open tick-coupling question: flips hold ~59/s (display
+vsync) while engine-ticks vary 28-60 with scene workload — ticks are
+workload-driven, not flip-locked. game-24 found the first-intro-fast bug:
+battle load stalls engine-ticks (~6/s) while flips keep going, the EMA
+followed down to the floor, and the first character intro ran fast
+(saturated gate + fast literals) until it recovered ~1-2 s later; the
+stall-hold + scene-snap above fix exactly that (second opinion v8 shaped the
+final form: rollback ring, 2-sample confirm, 1.5 % deadband, 20 s bound).
+game-25 closed the loop on hardware (336 s, exit 0, rev `2026-11-28h`): stall-hold +
+4-sample rollback fires on both loads (`60 flips/s 0 ticks/s, rolled back 4 samples`), no
+post-load staircase; per-load sequence stall -> hold -> snap to ~20 (ramping engine,
+~0.5 s) -> snap to 60; 10 scene-change snaps clean; sustained battle ticks 34-46 with
+smooth steering; 10 align fallbacks autorecovered, 0 watchdogs. Second opinion v9
+approves closure with no further iteration (intermediate snap-to-20 accepted as a real
+engine ramp, ~20 s bound kept, 1.5 % deadband + snap-always-writes kept). Safety
+semantics confirmed in `dyn_rate_thread`: (1) the discarded first post-stall sample and
+the snap-to-~20 are two different samples — stall exit with a jump arms `pend=1` and
+discards that sample, the snap applies on the 2nd consecutive jumped sample, which still
+shows the ramping engine; (2) at the ~20 s / 80-sample bound the hold simply expires and
+normal tracking resumes from the frozen pre-stall calibration, so a genuinely sustained
+sub-20 rate snaps within ~0.5 s — stale calibration is used for at most 2 samples, never
+indefinitely. Known limitation by design (P2): consumers tied to the rate storage
+`0x7A88C0/4` (still 60) are NOT compensated, so below 60 ticks/s they run in
+slow motion while the gated updater + 6 literals track real time — mixed
+speeds outside the gate. There is no consumer inventory to steer them.
+Open control (reviewer Q4, needs no new build): does the first intro also run
+fast in static `--frame-rate 60`? With constant literals there is no EMA to
+blame — if static shows it too, the "state initialized during the stall"
+hypothesis wins. Prediction: updater ~1x at any tick rate
+>= 30; integer clocks (`300/rate` truncation) and already-initialized
+durations still wobble on fast transitions, and sub-30 scenes slow down
+uniformly (coherent slow-motion, no mixed speeds). The `dyn-rate:` log also settles the open tick-coupling
+question: if engine-ticks/s stays 60 while flips/s drops, ticks are wall-clock
+driven (no slowdown, only choppiness); if both drop together, ticks are
+flip-locked.
+
+## Visual parity gate, 2026-11-27 (validated: menus/attacks back to 1x at 60)
+
+Menus, menu fire, confirmation/loading screens, character intros (lip-sync) and
+attacks/defenses ran ~2x fast at 60 flips/s while locomotion, battle clock,
+audio and video stayed correct. A long static+dynamic hunt closed every other
+lead: 11 float probes dead (no `1/30` or `30.0` left in f32 or f64), the
+integer-counter hunt exhausted (allocator depth counter, spawn chain, event
+queues, transition counter `0x43b880`), and the tick circuit mapped (master
+`0x8226bc` flip-driven 60/s in both modes, publisher `0x433c6e`, engine-tick
+callback `0x3243f0`, mirrors `0x81f370/74/78/820fb0` all absolved).
+
+The visual updater behind tick-loop vcall `[rax+0x18]` at `0x1e0260`
+(fn `0x1e0030`) advances one fixed step per call with no rate input: freezing
+it with NOPs leaves a black screen with engine/GPU/clock alive at 60 flips/s.
+The same manager object drives menus and battle attacks, while locomotion uses
+another path, so gating this vcall is safe for movement.
+
+`native_rate_patch` (rate 60 only) now installs a second trampoline next to the
+presentation-mode one: `SITE2 0x1e025d` (`mov rax,[rdi]; call [rax+0x18]`,
+6 bytes) jumps to `VCAVE 0x7301a0`, a fractional accumulator (acc += `VINCR`
+per tick (`VINCR` store, `0x7301f4`), fire when acc >= 65536). Static 60 uses `VINCR` 32768
+= every other tick (the parity behaviour); `--frame-rate auto` steers it live.
+Storage at `0x7301ec` (flag/acc/incr; VLOG packs acc/incr/hits/rdi from the
+same base), clear of the widescreen cave and the trace cave at `0x730200`.
+The cave pushes `rdx` (saved scratch for the accumulator) AND `rax` (padding)
+so the gated call keeps 16-byte stack alignment; both paths pop both.
+The gate state lives in the RX code segment, so after segment protection the
+loader re-opens four pages RWX (same as the runtime thunks): the cave page
+`0x730000` plus the literal pages `0x585000`/`0x579000`/`0x575000` (auto mode
+rewrites the six literals live). Without this the first gated tick faults
+writing its accumulator (game-17: write access to `VACC` at `eboot+0x7301b7`
+on tick 1, `edx` = acc after the first add).
+Revision history: the first fractional build pushed only `rdx`, leaving the
+gated call 8 bytes off — boot crashed deterministically ~700ms in
+(`0xc0000005` at `eboot+0x33868d`, `vmovaps` in resource-chunk parser
+`0x338670` reached via the tick chain with `rsp%16==8`). It looked like a
+first-tick-fire problem (`acc` 0x8000 vs 0 crashed byte-identically) but
+game-14’s push-free gate had fired tick 1 fine; the real killer was alignment.
+The next build then overlapped its own storage (69-byte code over `0x7301e2`)
+and would have faulted on the RX store next. Same guard pattern as the first
+trampoline: original-byte check, empty-cave check, relocation-overlap check.
+If menus/attacks now run at normal speed with locomotion unchanged, the model
+is confirmed; report the `EXPERIMENTAL` log line (it names the parity gate)
+plus the observation.
+
+`JSTARS_VLOG=1` (diagnostic, needs the gate on) adds 13 bytes to the cave
+that log every tick's `rdi` + a hit counter, plus a sampler thread reporting
+distinct objects and rates (`vlog:` lines) — it answers whether `SITE2`
+serves objects other than the menu manager (second opinion P1).

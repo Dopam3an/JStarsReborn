@@ -148,7 +148,7 @@ game-flow question, not a decoder question.
 
 ## Acceptance status
 
-Real on-hardware movie playback (this game, full story flow) has **not** been
-verified yet: it needs an FFmpeg build on a Windows machine with the full
-game folder, played until a cutscene. Until then the backend is
-code-reviewed + ABI-asserted, and the default build is unchanged.
+Verified on real hardware (2026-11-25): `opening_movie_US.mp4` (1280x720
+H.264 + AAC) plays correctly with the 256-byte frame alignment fix. Other
+movies on other machines are still untested: if one misbehaves, report the
+`AddSource` path, the `StreamInfo` lines and the two `first frame` lines.

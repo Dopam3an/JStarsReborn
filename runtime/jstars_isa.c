@@ -378,7 +378,10 @@ int jsi_emulate(const uint8_t *ip, size_t avail, JsiRegs *regs, size_t *out_len,
             else if (is_lz) res = (uint64_t)__builtin_clzll(src) - (64 - (uint64_t)width);
             else res = (uint64_t)__builtin_ctzll(src);
             write_dst(regs, dest, width, res, 0, 0);
-            set_flags(regs, (uint64_t)(JSI_CF | JSI_ZF),
+            // CF/ZF exact per SDM; SF/OF/AF/PF are undefined after LZCNT/TZCNT, so
+            // force them to 0 — the same value the inline block canonicalizes to —
+            // keeping the fault path and the fast path indistinguishable.
+            set_flags(regs, (uint64_t)(JSI_CF | JSI_ZF | JSI_SF | JSI_OF | JSI_AF | JSI_PF),
                       (src == 0 ? (uint64_t)JSI_CF : 0) | (res == 0 ? (uint64_t)JSI_ZF : 0));
             if (out_len) *out_len = mem.len;
             mn_copy(mn_out, mn_cap, is_lz ? "LZCNT" : "TZCNT");
@@ -513,6 +516,12 @@ static int jsi_is_prefix_byte(uint8_t c) {
            c == 0x2E || c == 0x36 || c == 0x3E || c == 0x26 || c == 0x64 || c == 0x65;
 }
 
+static int jsi_fast_defer_armed(void); // below (Windows thread / Linux stub)
+static size_t jsi_fast_record_sites(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap,
+                                    int need_lz, int need_tz);
+static size_t jsi_fast_patch_recorded(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap,
+                                      size_t used_in, int need_lz, int need_tz, size_t *used_out, int live);
+
 size_t jsi_patch_code_ex(uint8_t *code, size_t size, int need_lz, int need_tz) {
     size_t nlz = 0, ntz = 0, skipped = 0;
     for (size_t i = 0; i + 4 <= size; ++i) {
@@ -550,6 +559,11 @@ size_t jsi_patch_code_ex(uint8_t *code, size_t size, int need_lz, int need_tz) {
 
 size_t jsi_patch_code(uint8_t *code, size_t size) {
     if (getenv("JSTARS_NO_LZCNT_PATCH")) return 0;   // A/B switch for diagnosis
+    // v15.2: the UD2 rewrite ALWAYS runs, including deferred runs. Boot is
+    // bit-identical to parked; the deferred selection was recorded while the
+    // bytes were raw (jsi_fast_patch_lzcnt runs before us in the loader) and
+    // the trigger patches the recorded list. (v15.1 skipped the rewrite in
+    // defer mode and hung the boot 3/3 with a black screen after SubmitGfx #1.)
     JsiCpuWords w = jsi_cpu_words();
     int need_lz = !(w.ext1_ecx & (1u << 5));          // CPUID 80000001h:ECX.LZCNT
     int need_tz = !(w.leaf7_ebx & (1u << 3));         // CPUID 7:EBX.BMI1 (TZCNT)
@@ -592,6 +606,8 @@ static void a_rsp_adj(JsiAsm *a, int32_t d) { a8(a, 0x48); a8(a, 0x8D); a8(a, 0x
 static void a_push(JsiAsm *a, int r) { if (r >= 8) a8(a, 0x41); a8(a, 0x50 + (r & 7)); }
 static void a_pop(JsiAsm *a, int r) { if (r >= 8) a8(a, 0x41); a8(a, 0x58 + (r & 7)); }
 static void a_mov_imm32(JsiAsm *a, int r, uint32_t v) { if (r >= 8) a8(a, 0x41); a8(a, 0xB8 + (r & 7)); a32(a, v); }
+static void a16(JsiAsm *a, uint32_t v) { a8(a, v & 0xFF); a8(a, (v >> 8) & 0xFF); }
+static void a_mov_imm16(JsiAsm *a, int r, uint32_t v) { a8(a, 0x66); if (r >= 8) a8(a, 0x41); a8(a, 0xB8 + (r & 7)); a16(a, v); } // 66 prefix: mov r16,imm16 (upper half preserved)
 static void a_movzx8(JsiAsm *a, int dst, int src) {                   // movzx dst32, src8 (REX always present: sil/dil/r8b.. are intended)
     a_rex(a, 0, dst >> 3, 0, src >> 3); a8(a, 0x0F); a8(a, 0xB6); a8(a, 0xC0 | ((dst & 7) << 3) | (src & 7));
 }
@@ -796,7 +812,19 @@ size_t jsi_fast_patch(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t j
         size_t n = jsi_fast_build(jit + used, jit_cap - used, (uint64_t)(uintptr_t)(jit + used), site, 15,
                                   (uint64_t)(uintptr_t)site, &len);
         int64_t rel = (int64_t)(uintptr_t)(jit + used) - (int64_t)(uintptr_t)(site + 5);
-        if (!n || len < 5 || rel > INT32_MAX || rel < INT32_MIN) { ++rejected; continue; }
+        if (!n || len < 5 || rel > INT32_MAX || rel < INT32_MIN) {
+            // One-time diagnostics: raw bytes of the first rejected sites, so the next
+            // iteration can extend the builder to the forms the game actually executes.
+            static int nrej_logged = 0;
+            if (nrej_logged < 10) {
+                char hex[46]; size_t hl = 0;
+                for (size_t b = 0; b < 15 && hl + 3 < sizeof hex; ++b)
+                    hl += (size_t)snprintf(hex + hl, sizeof hex - hl, "%s%02x", b ? " " : "", site[b]);
+                rt_logf("BMI1 fast path: site %#x not handled (form %s)", sites[i], hex);
+                ++nrej_logged;
+            }
+            ++rejected; continue;
+        }
         site[0] = 0xE9;
         int32_t r32 = (int32_t)rel;
         memcpy(site + 1, &r32, 4);
@@ -814,6 +842,721 @@ size_t jsi_fast_patch_hot(uint8_t *image, size_t image_bytes, uint8_t *jit, size
     JsiCpuWords w = jsi_cpu_words();
     if (w.leaf7_ebx & (1u << 3)) return 0;                   // the CPU has BMI1: nothing to do
     return jsi_fast_patch(image, image_bytes, jit, jit_cap, k_hot_sites, sizeof k_hot_sites / sizeof *k_hot_sites);
+}
+
+// ---- LZCNT/TZCNT fast path: no fault ----------------------------------------------------------
+// game-25 measured ~68k faults/s on Ivy Bridge, ~84% of them LZCNT (11.7M at 0x47b120 and
+// 7.1M at 0x47da1b alone over one 336 s session). Each fault is a kernel transition plus the
+// VEH/handler work, so inlining the hottest counters pays for itself immediately.
+// Unlike BMI1 (VEX: always >= 5 bytes) LZCNT/TZCNT are F3 0F BC/BD, so only forms of 5+ bytes
+// total (counting legacy prefixes before F3: the scanner walks back over them to the true start)
+// can take the rel32 jump; shorter ones (plain register form = 4 bytes) and exotic prefixes
+// keep going through the UD2 + fault path, which stays correct.
+// Flag semantics (Intel SDM): CF = (src == 0); ZF = (result == 0); OF/SF/AF/PF undefined.
+// Nonzero path ends in xor (LZCNT: 63/31/15-bsr, 15 for the 16-bit form) or test (TZCNT: bsf),
+// both of which set ZF/CF exactly as specified; the zero path (mov W + or 0 + stc) sets ZF = 0, CF = 1.
+// The 0x66 prefix selects the 16-bit form: every data op runs 16-bit so the upper half of the
+// destination is preserved exactly like the CPU and the emulator's width-16 write_dst do.
+// Memory forms are loaded into the destination first with the original addressing bytes (REX/segment/0x67
+// prefixes are copied verbatim except F3; F0/F2 and RIP-relative are rejected).
+// The block runs on the game's stack (reached by jmp, no call), so after the load
+// it steps 128 bytes below rsp before touching the stack: the game's PS4 (SysV)
+// leaf functions may keep live locals in the red zone, and the old block's bare
+// pushfq wrote its 8 bytes at [rsp-8] in place (this file's BMI builder already
+// steps over it with lea rsp,[rsp-136]; here 128 keeps the alignment).
+// The load runs first on the original rsp, so rsp-relative addressing keeps
+// working; rsp as a register source is untouched by the move, and rsp as a
+// destination is rejected outright (it would move the stack pointer).
+// "op r/m, r32/64" with a 0F escape: BSR (BD) / BSF (BC).
+static void a_op_0frr(JsiAsm *a, int w, unsigned opc2, int dst, int src) {
+    a_rex(a, w, dst >> 3, 0, src >> 3); a8(a, 0x0F); a8(a, opc2); a8(a, 0xC0 | ((dst & 7) << 3) | (src & 7));
+}
+
+typedef struct {
+    int is_lz;                 // 1 = LZCNT (F3 0F BD), 0 = TZCNT (F3 0F BC)
+    int w;                     // 1 = 64-bit, 0 = 32-bit (REX.W; wins over 0x66)
+    int has66;                 // 0x66 prefix seen (16-bit form when w == 0)
+    int dst;                   // destination register
+    int rm;                    // source register, or -1 for a memory operand
+    uint8_t addrpfx[6];        // copied address prefixes (REX/segment/0x67, never F3/0x66/F0/F2)
+    size_t npfx;
+    uint8_t mem[6];            // ModRM, SIB, displacement of the memory operand (verbatim)
+    size_t memlen, len;
+} JsiLz;
+
+static int jsi_lzcnt_parse(const uint8_t *p, size_t avail, JsiLz *o) {
+    memset(o, 0, sizeof *o);
+    size_t i = 0;
+    int W = 0, R = 0, B = 0;
+    for (;;) { // legacy prefixes: segment overrides and 0x67 are kept (copied
+        // into the mem-load mov); 0x66 selects the 16-bit form (recorded, the
+        // builder re-emits it). F0/F2/extra-F3 reject (the fault path refuses
+        // them too: jsi_emulate returns -1 for lock/seg).
+        if (i >= avail) return 0;
+        uint8_t c = p[i];
+        if (c == 0x66) { o->has66 = 1; ++i; }
+        else if (c == 0x2E || c == 0x36 || c == 0x3E || c == 0x26 || c == 0x64 || c == 0x65 || c == 0x67) {
+            if (o->npfx + 1 >= sizeof o->addrpfx) return 0;
+            o->addrpfx[o->npfx++] = c; ++i;
+        } else break;
+    }
+    if (i >= avail) return 0;
+    if (p[i] != 0xF3) return 0;
+    ++i; // F3 consumed (never copied: the replacement mov must not carry it)
+    if (i < avail && (p[i] & 0xF0) == 0x40) {
+        uint8_t rex = p[i];
+        W = (rex >> 3) & 1; R = (rex >> 2) & 1; B = rex & 1;
+        if (o->npfx + 1 >= sizeof o->addrpfx) return 0;
+        o->addrpfx[o->npfx++] = rex; ++i;
+    }
+    if (i + 2 >= avail || p[i] != 0x0F) return 0;
+    if (p[i + 1] == 0xBD) o->is_lz = 1;
+    else if (p[i + 1] == 0xBC) o->is_lz = 0;
+    else return 0;
+    i += 2;
+    if (i >= avail) return 0;
+    uint8_t modrm = p[i];
+    int mod = modrm >> 6, reg = (modrm >> 3) & 7, rm = modrm & 7;
+    o->w = W; o->dst = reg | (R << 3);
+    if (mod == 3) { o->rm = rm | (B << 3); o->len = i + 1; }
+    else {
+        if (mod == 0 && rm == 5) return 0;                 // RIP-relative: disp needs rebasing, reject
+        size_t extra = 0;
+        if (rm == 4) {
+            if (i + 1 >= avail) return 0;
+            extra += 1;
+            if (mod == 0 && (p[i + 1] & 7) == 5) extra += 4; // SIB without base: disp32
+        }
+        if (mod == 1) extra += 1; else if (mod == 2) extra += 4;
+        if (i + 1 + extra > avail || 1 + extra > sizeof o->mem) return 0;
+        o->rm = -1;
+        memcpy(o->mem, p + i, 1 + extra);
+        o->memlen = 1 + extra;
+        o->len = i + 1 + extra;
+    }
+    return 1;
+}
+
+// Builds the replacement block for the LZCNT/TZCNT instruction at `insn` (game address
+// site_addr) into out/cap, to run at out_addr. Returns the block length, 0 when the form is
+// not handled. *len_out = length of the original instruction.
+size_t jsi_fast_build_lzcnt(uint8_t *out, size_t cap, uint64_t out_addr, const uint8_t *insn, size_t avail,
+                             uint64_t site_addr, size_t *len_out) {
+    JsiLz d;
+    if (!jsi_lzcnt_parse(insn, avail, &d)) return 0;
+    // Cross-check against the reference decoder: the parse must cover exactly the instruction.
+    char mn[16] = {0}; size_t declen = 0;
+    if (!jsi_decode(insn, avail, mn, sizeof mn, &declen) || declen != d.len) return 0;
+    if (!((d.is_lz && !strcmp(mn, "LZCNT")) || (!d.is_lz && !strcmp(mn, "TZCNT")))) return 0;
+    if (d.len < 5) return 0; // shorter than the rel32 jump that replaces it (e.g. plain 32-bit register form)
+    if (d.dst == 4) return 0; // rsp destination would move the stack pointer (mirrors the BMI builder)
+    JsiAsm A = {out, out + cap, 0}, *a = &A;
+    int w = d.w, D = d.dst;
+    // 16-bit form (0x66 without REX.W; W wins on real hardware too): every data
+    // op runs 16-bit so the upper half of D is preserved exactly like the CPU
+    // and jsi_emulate's width-16 write_dst do. CF/ZF per SDM: CF = (src == 0);
+    // ZF = (result == 0); the xor/test at each path end sets both exactly.
+    int is16 = !d.w && d.has66;
+    int S = d.rm >= 0 ? d.rm : D;
+    if (d.rm < 0) { // mov D,[mem] with the original addressing (same pattern as the BMI builder)
+        // addrpfx already holds the exact prefix bytes the mov needs (legacy prefixes + the
+        // original REX: same W, same R for the same destination, same X/B for the addressing).
+        if (is16) a8(a, 0x66);
+        for (size_t k = 0; k < d.npfx; ++k) a8(a, d.addrpfx[k]);
+        a8(a, 0x8B);
+        a8(a, (d.mem[0] & 0xC7) | ((D & 7) << 3));
+        for (size_t k = 1; k < d.memlen; ++k) a8(a, d.mem[k]);
+    }
+    // Step below the red zone BEFORE any stack use (see the section header).
+    // Every path below (compute, canonicalization, optional spin) runs with
+    // rsp-128 and restores it before the final jump; neither lea touches flags.
+    a_rsp_adj(a, -128);                                  // lea rsp,[rsp-128]
+    // Optional calibrated delay (JSTARS_LZCNT_SPIN=N iterations of dec/jnz on a
+    // scratch register that is neither source nor destination): the same block
+    // plus ~2-3 cycles per iteration, for the timing-vs-bug experiment. The
+    // scratch is pushed/popped, so no live register is disturbed; the compute
+    // below resets the flags the loop clobbers.
+    long spin = 0;
+    { const char *se = getenv("JSTARS_LZCNT_SPIN"); if (se && *se) { spin = strtol(se, NULL, 0); if (spin < 0) spin = 0; if (spin > 100000000L) spin = 100000000L; } }
+    if (spin > 0) {
+        static const int order[] = {1, 2, 0, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        int R = -1;
+        for (size_t k = 0; k < sizeof order / sizeof *order; ++k)
+            if (order[k] != S && order[k] != D) { R = order[k]; break; }
+        if (R < 0) return 0;
+        a_push(a, R);
+        a_mov_imm32(a, R, (uint32_t)spin);
+        uint8_t *ltop = a->p;
+        a_grp(a, 0, 0xFF, 1, R);                          // dec R32
+        uint8_t *jback = a_j8(a, 0x75);                   // jnz loop
+        if (!jback) a->err = 1;
+        else { long bd = (long)(ltop - (jback + 1)); if (bd < -128 || bd > 127) a->err = 1; else *jback = (uint8_t)bd; }
+        a_pop(a, R);
+    }
+    if (is16) a8(a, 0x66);
+    a_op_rr(a, w, 0x85, S, S);                                // test S,S
+    uint8_t *jzero = a_j8(a, 0x74);                           // jz zero
+    if (d.is_lz) {
+        if (is16) a8(a, 0x66);
+        a_op_0frr(a, w, 0xBD, D, S);                          // bsr D,S
+        if (is16) a8(a, 0x66);
+        a_grp_i8(a, w, 0x83, 6, D, is16 ? 15 : (w ? 63 : 31)); // xor D,15/63/31 (ZF/CF exact)
+    } else {
+        if (is16) a8(a, 0x66);
+        a_op_0frr(a, w, 0xBC, D, S);                          // bsf D,S
+        if (is16) a8(a, 0x66);
+        a_op_rr(a, w, 0x85, D, D);                            // test D,D (ZF/CF exact)
+    }
+    uint8_t *jdone = a_j8(a, 0xEB);                           // jmp done
+    a_bind(a, jzero);
+    if (is16) a_mov_imm16(a, D, 16);                          // mov D,16 (upper half preserved)
+    else a_mov_imm32(a, D, (uint32_t)(w ? 64 : 32));          // mov D,64/32
+    if (is16) a8(a, 0x66);
+    a_grp_i8(a, w, 0x83, 1, D, 0);                            // or D,0 (ZF = 0)
+    a8(a, 0xF9);                                              // stc (CF = 1)
+    a_bind(a, jdone);
+    // Canonicalize the architecturally-undefined flags (SF/PF/AF/OF) to 0 so the
+    // inline block and the fault-path emulator are indistinguishable: CF/ZF stay
+    // exact, the rest is forced to a fixed value instead of leaking residue
+    // (xor/test/or preserve the incoming AF; bsr/bsf leave most flags undefined).
+    a8(a, 0x9C);                                                       // pushfq
+    a8(a, 0x80); a8(a, 0x24); a8(a, 0x24); a8(a, 0x6B);                 // and byte [rsp],0x6B (clear PF/AF/SF)
+    a8(a, 0x80); a8(a, 0x64); a8(a, 0x24); a8(a, 0x01); a8(a, 0xF7);     // and byte [rsp+1],0xF7 (clear OF)
+    a8(a, 0x9D);                                                       // popfq
+    a_rsp_adj(a, 128);                                   // lea rsp,[rsp+128]: restore the game rsp
+    // jmp site+len
+    a8(a, 0xE9);
+    int64_t rel = (int64_t)(site_addr + d.len) - (int64_t)(out_addr + (uint64_t)(a->p - out) + 4);
+    if (rel > INT32_MAX || rel < INT32_MIN) return 0;
+    a32(a, (uint32_t)(int32_t)rel);
+    if (a->err) return 0;
+    if (len_out) *len_out = d.len;
+    return (size_t)(a->p - out);
+}
+
+// ---- JSTARS_LZCNT_SKIP (diagnosis/bisect): image-relative offsets (as printed by
+// JSTARS_LZCNT_TRACE) that keep the UD2 + fault path. Comma-separated "addr" or "lo-hi",
+// hex with optional 0x, e.g. JSTARS_LZCNT_SKIP=0x47d5c0-0x47e400,0x87278a. Parsed once per
+// jsi_fast_patch_lzcnt() call; the synthetic selftest calls _ex directly and is unaffected.
+// NOTE: sites 0x47da1b, 0x47d819 and 0x47d81e are always skipped (defaults,
+// appended after the env ranges): game-26 boot race + combat-entry race,
+// see jsi_lzcnt_skip_init.
+#define LZCNT_SKIP_MAX 16
+static uint64_t lzskip_lo[LZCNT_SKIP_MAX], lzskip_hi[LZCNT_SKIP_MAX];
+static int lzskip_n;
+static void jsi_lzcnt_skip_init(void) {
+    lzskip_n = 0;
+    const char *e = getenv("JSTARS_LZCNT_SKIP");
+    if (e) {
+        while (*e && lzskip_n < LZCNT_SKIP_MAX) {
+            while (*e == ' ' || *e == ',') ++e;
+            if (!*e) break;
+            char *end = NULL;
+            uint64_t lo = strtoull(e, &end, 0);
+            if (end == e) break;
+            e = end;
+            uint64_t hi = lo;
+            if (*e == '-') { ++e; hi = strtoull(e, &end, 0); if (end == e) break; e = end; }
+            lzskip_lo[lzskip_n] = lo; lzskip_hi[lzskip_n] = hi; ++lzskip_n;
+        }
+    }
+    // game-26 boot race (default skip): site 0x47da1b (LZCNT rax,[r15+rdx+0x3f8],
+    // the hottest LZCNT site) is bit-exact inline (1803-check execution
+    // differential green on Ivy Bridge), but running it inline wins an init race
+    // with the video thread: NULL rdi dereferenced at eboot.bin+0x622f2 ~1 s
+    // after start, 3/3 with the fast path, 0/4 with this site on the fault
+    // path (bisected 0x47d5c0-0x47e400 -> ... -> single site). Plus the 16-bit
+    // site 0x47b120 (prefix backwalk, see the fast-path scanner), the other 39
+    // sites stay inline. Kept on the fault path unconditionally: the race is in
+    // the game's threading, not in our codegen, so no env combination re-arms it
+    // by accident (use a debugger + JSTARS_LZCNT_SKIP/SDL builds to experiment).
+    if (lzskip_n < LZCNT_SKIP_MAX) {
+        lzskip_lo[lzskip_n] = 0x47da1b; lzskip_hi[lzskip_n] = 0x47da1b; ++lzskip_n;
+    }
+    // combat-entry race (default skips, PROBABILITY-REDUCING ONLY, not proven):
+    // bisected 0x47d5c0-0x47dc00 -> 0x47d5c0-0x47d900 (3 sites) -> singles
+    // 0x47d819/0x47d81e/0x47d8bc all crash alone, pairs: 819+81e booted clean once,
+    // 819+8bc and 81e+8bc crash. Against a flaky ~3/4 crash rate a single clean run
+    // proves nothing, so treat the pair as "reduces probability", NOT as the proven
+    // culprit (reviewer warning: game-27 clean on this config may have been luck).
+    // Until proven otherwise, these two stay on the fault path with 0x47da1b.
+    // 0x47d8bc stays inline (same evidence grade: unproven either way); when the
+    // fast path is opted in, 0x47b120 (16-bit, prefix backwalk) goes inline too,
+    // so 39 of 61 sites stay inline.
+    if (lzskip_n + 2 <= LZCNT_SKIP_MAX) {
+        lzskip_lo[lzskip_n] = 0x47d819; lzskip_hi[lzskip_n] = 0x47d819; ++lzskip_n;
+        lzskip_lo[lzskip_n] = 0x47d81e; lzskip_hi[lzskip_n] = 0x47d81e; ++lzskip_n;
+    }
+    if (lzskip_n) rt_logf("LZCNT fast path: JSTARS_LZCNT_SKIP keeps %d range(s) on the fault path", lzskip_n);
+}
+static int jsi_lzcnt_skipped(uint64_t off) {
+    for (int k = 0; k < lzskip_n; ++k)
+        if (off >= lzskip_lo[k] && off <= lzskip_hi[k]) return 1;
+    return 0;
+}
+
+// Rewrites every LZCNT/TZCNT instruction in [image, image+image_bytes) that the builder
+// handles into a jump to inline code in `jit`. Must run BEFORE jsi_patch_code() (it needs the
+// original bytes; afterwards the sites hold UD2). Same CPU/build gating as the BMI fast path.
+// live=1 is the deferred path (game threads running): each site is patched with
+// its own page(s) RWX'd (executable pages only), tail-first/E9-last, then the
+// page(s) restored + flushed, so a racing fetch only ever sees raw LZCNT (safe:
+// generic fault emulation) or a complete jmp.
+static size_t jsi_fast_scan_patch(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap,
+                                 size_t used_in, int need_lz, int need_tz, size_t *used_out, int live) {
+    size_t used = used_in, patched = 0, rejected = 0, scanned = 0, skipped = 0;
+    size_t last_end = 0; // end offset of the last successful patch (backwalk guard below)
+    int trace = getenv("JSTARS_LZCNT_TRACE") != 0; // per-site log: address + raw bytes + verdict
+    for (size_t i = 0; i + 4 <= image_bytes; ++i) {
+        if (image[i] != 0xF3) continue;
+        size_t n = image_bytes - i < 15 ? image_bytes - i : 15;
+        char mn[16] = {0}; size_t len = 0;
+        if (!jsi_decode(image + i, n, mn, sizeof mn, &len)) continue;
+        if (strcmp(mn, "LZCNT") && strcmp(mn, "TZCNT")) continue;
+        if (!((!strcmp(mn, "LZCNT") && need_lz) || (!strcmp(mn, "TZCNT") && need_tz))) continue;
+        ++scanned;
+        if (jsi_lzcnt_skipped(i)) {
+            ++skipped;
+            if (trace) rt_logf("LZCNT site %#zx: skipped (JSTARS_LZCNT_SKIP)", i);
+            continue;
+        }
+        // The true instruction may start a few bytes BEFORE this F3: a legacy
+        // prefix (e.g. 0x66 = 16-bit form, as in game site 0x47b120) makes the
+        // forward decode look like a short register form that the builder then
+        // rejects for length. Walk back over prefix bytes (cap 4), but never
+        // into a region already rewritten: its tail bytes are jmp rel32/CC
+        // padding and would decode spuriously (in the honest case the true
+        // start is always at/after last_end, so the guard only costs coverage
+        // in adversarial adjacency, never correctness).
+        size_t start = i;
+        while (start > last_end && start > 0 && (i - start) < 4 && jsi_is_prefix_byte(image[start - 1]))
+            --start;
+        uint8_t *site = image + start;
+        size_t navail = image_bytes - start < 15 ? image_bytes - start : 15;
+        used = (used + 15) & ~(size_t)15;
+        if (used >= jit_cap) { rt_logf("LZCNT fast path: code area full"); break; }
+        size_t olen = 0;
+        size_t nb = jsi_fast_build_lzcnt(jit + used, jit_cap - used, (uint64_t)(uintptr_t)(jit + used),
+                                         site, navail, (uint64_t)(uintptr_t)site, &olen);
+        int64_t rel = (int64_t)(uintptr_t)(jit + used) - (int64_t)(uintptr_t)(site + 5);
+        int ok = nb && olen >= 5 && rel >= INT32_MIN && rel <= INT32_MAX;
+        if (trace) {
+            // Log BEFORE rewriting: site still holds the original bytes (build does not touch it).
+            size_t hb = olen ? olen : (navail < 9 ? navail : 9);
+            char hex[46]; size_t hl = 0;
+            for (size_t b = 0; b < hb && hl + 3 < sizeof hex; ++b)
+                hl += (size_t)snprintf(hex + hl, sizeof hex - hl, "%s%02x", b ? " " : "", site[b]);
+            if (start == i)
+                rt_logf("LZCNT site %#zx: %s (len %u) -> %s", i, hex,
+                        (unsigned)(olen ? olen : n), ok ? "inline" : "fault handler");
+            else
+                rt_logf("LZCNT site %#zx (start %#zx): %s (len %u) -> %s", i, start, hex,
+                        (unsigned)(olen ? olen : navail), ok ? "inline" : "fault handler");
+        }
+        if (!ok) { ++rejected; continue; }
+#if !defined(_WIN32)
+        (void)live; // deferred live-patching is Windows-only; plain write below
+#else
+        // Deferred live patch (game running): RWX only this site's own page(s),
+        // and only if they are executable — a data-segment F3 match must never
+        // be "restored" to RX. The JIT block for this site was already emitted
+        // above; it is flushed visible before the final E9 byte lands.
+        DWORD saved[2] = {0, 0};
+        uintptr_t live_pages[2] = {0, 0};
+        int live_np = 0, live_ok = 1;
+        if (live) {
+            SIZE_T pg = (SIZE_T)os_page_size();
+            uintptr_t pa = (uintptr_t)site & ~(uintptr_t)(pg - 1);
+            uintptr_t pb = (uintptr_t)(site + olen - 1) & ~(uintptr_t)(pg - 1);
+            for (uintptr_t p = pa; ; p += pg) {
+                MEMORY_BASIC_INFORMATION mi;
+                if (!VirtualQuery((LPCVOID)p, &mi, sizeof mi) ||
+                    !(mi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                                     PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+                    live_ok = 0;
+                    break;
+                }
+                if (p == pa) { live_pages[0] = p; saved[0] = mi.Protect; live_np = 1; }
+                else if (live_np == 1) { live_pages[1] = p; saved[1] = mi.Protect; live_np = 2; }
+                else { live_ok = 0; break; } // >2 pages for <=15 B: refuse, don't guess
+                if (p == pb) break;
+            }
+            for (int k = 0; k < live_np && live_ok; ++k) {
+                DWORD op = 0;
+                if (!VirtualProtect((LPVOID)live_pages[k], pg, PAGE_EXECUTE_READWRITE, &op))
+                    live_ok = 0;
+            }
+            if (!live_ok) {
+                for (int k = 0; k < live_np; ++k) {
+                    DWORD op = 0;
+                    VirtualProtect((LPVOID)live_pages[k], pg, saved[k], &op);
+                }
+                ++rejected;
+                if (trace) rt_logf("LZCNT site %#zx: skipped (live page not executable)", i);
+                continue;
+            }
+            // JIT block for this site was already emitted above (jsi_fast_build_lzcnt
+            // into jit+used); flush it visible BEFORE any thread can jump to it.
+            FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+        }
+#endif
+        // Tail-first, E9 last (was E9-first; single-threaded boot can't tell,
+        // live racing fetches can: before the E9 byte lands they still see raw
+        // LZCNT/UD2 and fault safely into the emulator).
+        int32_t r32 = (int32_t)rel;
+        memcpy(site + 1, &r32, 4);
+        memset(site + 5, 0xCC, olen - 5);
+        site[0] = 0xE9;
+#ifdef _WIN32
+        if (live) {
+            SIZE_T pg = (SIZE_T)os_page_size();
+            for (int k = 0; k < live_np; ++k) {
+                DWORD op = 0;
+                VirtualProtect((LPVOID)live_pages[k], pg, saved[k], &op);
+            }
+            FlushInstructionCache(GetCurrentProcess(), NULL, 0); // jmp now visible; block already was
+        }
+#endif
+        used += nb;
+        ++patched;
+        i = start + olen - 1;
+        last_end = start + olen;
+    }
+    rt_logf("LZCNT fast path: %u of %u sites rewritten to inline code (%u left to the fault handler, %u skipped), %u bytes of code",
+            (unsigned)patched, (unsigned)scanned, (unsigned)rejected, (unsigned)skipped, (unsigned)(used - used_in));
+    if (used_out) *used_out = used;
+    return patched;
+}
+
+// Same scan as _ex, but appends to an already-used JIT area (the deferred
+// arming path writes into the upper half of the JIT buffer, so boot-time
+// blocks are never clobbered). Returns sites patched; *used_out = new mark.
+size_t jsi_fast_patch_lzcnt_append(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap,
+                                   size_t used_in, int need_lz, int need_tz, size_t *used_out, int live) {
+    return jsi_fast_scan_patch(image, image_bytes, jit, jit_cap, used_in, need_lz, need_tz, used_out, live);
+}
+
+size_t jsi_fast_patch_lzcnt_ex(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap,
+                               int need_lz, int need_tz) {
+    size_t used = 0;
+    size_t n = jsi_fast_scan_patch(image, image_bytes, jit, jit_cap, 0, need_lz, need_tz, &used, 0);
+    (void)used;
+    return n;
+}
+
+size_t jsi_fast_patch_lzcnt(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap) {
+    if (getenv("JSTARS_NO_LZCNT_PATCH")) return 0;            // same A/B switch as the UD2 rewrite
+    jsi_lzcnt_skip_init();
+    if (getenv("JSTARS_NO_LZCNT_FASTPATH")) {                 // legacy A/B switch (game-26 boot crash):
+        rt_logf("LZCNT fast path: disabled by JSTARS_NO_LZCNT_FASTPATH (UD2 + fault path, as in rev 28h)");
+        return 0;                                             // UD2 rewrite still runs: exact rev-28h behavior
+    }
+    JsiCpuWords w = jsi_cpu_words();
+    int need_lz = !(w.ext1_ecx & (1u << 5));
+    int need_tz = !(w.leaf7_ebx & (1u << 3));
+    if (jsi_fast_defer_armed()) {
+        // Deferred activation, automatic since v15.3 (A/B 291: +19% fps in
+        // the CPU-bound 3D map, 42% fewer faults, 0 crashes): RECORD the
+        // normal fast selection now (bytes still raw) without patching
+        // anything. The UD2 rewrite below still runs for every site, so boot
+        // stays parked; the trigger later rebuilds each recorded site into
+        // JIT+0x8000 and live-patches it. Opt out with JSTARS_FAST_DEFER=0
+        // (falls through to parked/immediate below). See jsi_fast_defer_init().
+        size_t nrec = 0;
+        if (need_lz || need_tz)
+            nrec = jsi_fast_record_sites(image, image_bytes, jit, jit_cap, need_lz, need_tz);
+        rt_logf("LZCNT fast path: deferred activation armed (%u site(s) recorded; automatic since v15.3, JSTARS_FAST_DEFER=0 disables; trigger patches the recorded list)",
+                (unsigned)nrec);
+        return 0;
+    }
+    // Parked when the automatic deferred arming is explicitly disabled and no
+    // immediate experiment is requested (JSTARS_LZCNT_FASTPATH=1 together with
+    // JSTARS_FAST_DEFER=0 restores the old boot-time fast path for experiments;
+    // UD2 + fault path otherwise, as in rev 28h).
+    if (!getenv("JSTARS_LZCNT_FASTPATH")) {
+        rt_logf("LZCNT fast path: parked (automatic deferred arming disabled by JSTARS_FAST_DEFER=0; UD2 + fault path as in rev 28h)");
+        return 0;
+    }
+    if (!need_lz && !need_tz) return 0;                        // CPU has both: nothing to do
+    return jsi_fast_patch_lzcnt_ex(image, image_bytes, jit, jit_cap, need_lz, need_tz);
+}
+
+// ---- Deferred activation (reviewer v15.2: record at boot, patch at trigger;
+// automatic by default since v15.3: A/B 291 proved +19% fps / 0 crashes) ----
+// Boot is bit-identical to parked: jsi_fast_patch_lzcnt RECORDS the normal
+// fast selection while the bytes are still raw (it runs before the UD2
+// rewrite), then the UD2 rewrite covers every site. After
+// JSTARS_FAST_DEFER_MS ms or the first compute dispatch
+// (JSTARS_FAST_AFTER_COMPUTE=1), whichever fires first, the deferred thread
+// rebuilds each RECORDED site into the UPPER half of the JIT buffer (boot-time
+// blocks are never touched) and live-patches it. No re-scan: the recorded
+// bytes are authoritative (v15.0 re-scanned UD2'd bytes and found 0 sites;
+// v15.1 left the boot raw and hung it 3/3, so raw boot stays guilty until the
+// v15.2 boot proves the thread innocent).
+// Write order per site is tail-first, E9-byte last: any racing fetch sees
+// either UD2 (safe: emulator) or a complete jmp rel32 (safe: JIT).
+// A thread that already faulted just emulates (correct, only slower).
+#ifdef _WIN32
+void rt_gpu_stats(uint64_t out[5]); // jstars_rt.h (local prototype: avoid include churn here)
+static uint8_t *g_defer_image; static size_t g_defer_bytes;
+static uint8_t *g_defer_jit; static size_t g_defer_jitcap;
+static DWORD g_defer_ms; static int g_defer_compute;
+#define DEFER_JIT_BASE 32768u // boot-time blocks live below this (observed < 11 KiB); deferred above
+static int jsi_fast_defer_armed(void) {
+    // Automatic since v15.3 (A/B 291 proved +19% fps / 0 crashes): armed
+    // unless explicitly disabled. JSTARS_FAST_DEFER_MS /
+    // JSTARS_FAST_AFTER_COMPUTE still tune the trigger (defaults 150000 ms /
+    // on); JSTARS_FAST_DEFER=0 restores parked (with JSTARS_LZCNT_FASTPATH=1
+    // selecting the old immediate boot-time fast path for experiments).
+    const char *off = getenv("JSTARS_FAST_DEFER");
+    if (off && (!strcmp(off, "0") || !strcmp(off, "off") || !strcmp(off, "no")))
+        return 0;
+    return 1;
+}
+static DWORD WINAPI fast_defer_main(LPVOID p) {
+    (void)p;
+    DWORD t0 = GetTickCount();
+    for (;;) {
+        Sleep(250);
+        char why[48] = {0};
+        if (g_defer_ms && GetTickCount() - t0 >= g_defer_ms) snprintf(why, sizeof why, "timer %lu ms", (unsigned long)g_defer_ms);
+        if (!why[0] && g_defer_compute) {
+            uint64_t st[5] = {0, 0, 0, 0, 0}; rt_gpu_stats(st);
+            if (st[1] > 0) snprintf(why, sizeof why, "first compute dispatch");
+        }
+        if (!why[0]) continue;
+        rt_logf("fast-defer: trigger (%s); arming deferred LZCNT sites into JIT+0x%x...", why, DEFER_JIT_BASE);
+        jsi_lzcnt_skip_init(); // defaults + JSTARS_LZCNT_SKIP (deferred runs must not carry C4-style SKIP)
+        JsiCpuWords w = jsi_cpu_words();
+        int need_lz = !(w.ext1_ecx & (1u << 5));
+        int need_tz = !(w.leaf7_ebx & (1u << 3));
+        size_t cap2 = (g_defer_jitcap > DEFER_JIT_BASE) ? g_defer_jitcap - DEFER_JIT_BASE : 0;
+        size_t used_out = 0, patched = 0;
+        if (g_defer_image && cap2 > 4096 && (need_lz || need_tz)) {
+            size_t page = os_page_size();
+            // JIT window only. The image pages are handled per-site inside the
+            // append (RWX only executable site pages, restored afterwards):
+            // v15.0 RWX'd the WHOLE image and restored it to RX, stripping W
+            // from data segments — the game itself crashed on its next data
+            // write (game-ab-deferred.log: CRI thread MOV [R15+0xE4] fault).
+            uintptr_t j0 = (uintptr_t)(g_defer_jit + DEFER_JIT_BASE) & ~(page - 1);
+            uintptr_t j1 = ((uintptr_t)(g_defer_jit + DEFER_JIT_BASE) + cap2 + page - 1) & ~(page - 1);
+            // X stays on while widening to RWX: racing fetches keep executing.
+            if (os_protect((void*)j0, j1 - j0, OS_PROT_R | OS_PROT_W | OS_PROT_X) == 0) {
+                patched = jsi_fast_patch_recorded(g_defer_image, g_defer_bytes,
+                                                  g_defer_jit + DEFER_JIT_BASE, cap2,
+                                                  0, need_lz, need_tz, &used_out, 1);
+                os_protect((void*)j0, j1 - j0, OS_PROT_R | OS_PROT_X);
+                FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+            } else rt_logf("fast-defer: protection change failed, sites stay on the fault path");
+        }
+        rt_logf("fast-defer: done (%u site(s) armed, %u bytes at JIT+0x%x)", (unsigned)patched, (unsigned)used_out, DEFER_JIT_BASE);
+        return 0;
+    }
+}
+void jsi_fast_defer_init(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap) {
+    if (!jsi_fast_defer_armed()) return;
+    const char* ms = getenv("JSTARS_FAST_DEFER_MS");
+    g_defer_ms = (ms && *ms) ? (DWORD)strtoul(ms, NULL, 0) : 150000; // default: backstop only
+    const char* cp = getenv("JSTARS_FAST_AFTER_COMPUTE");
+    g_defer_compute = (cp && *cp) ? (strcmp(cp, "0") != 0) : 1;      // default: on
+    g_defer_image = image; g_defer_bytes = image_bytes; g_defer_jit = jit; g_defer_jitcap = jit_cap;
+    rt_logf("fast-defer: armed (timer %lu ms%s, after-compute %s%s; boot stays parked)",
+            (unsigned long)g_defer_ms, (ms && *ms) ? "" : " [default]",
+            g_defer_compute ? "on" : "off", (cp && *cp) ? "" : " [default]");
+    HANDLE h = CreateThread(NULL, 1 << 20, fast_defer_main, NULL, 0, NULL);
+    if (h) CloseHandle(h);
+}
+#else
+static int jsi_fast_defer_armed(void) { return 0; }
+void jsi_fast_defer_init(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap) {
+    (void)image; (void)image_bytes; (void)jit; (void)jit_cap;
+    if (getenv("JSTARS_FAST_DEFER_MS") || getenv("JSTARS_FAST_AFTER_COMPUTE"))
+        rt_logf("fast-defer: Windows-only, ignored on Linux");
+}
+#endif
+
+#ifndef DEFER_JIT_BASE
+#define DEFER_JIT_BASE 32768u // keep in sync with the Windows defer section above
+#endif
+// ---- Deferred activation v15.2: record at boot, patch at trigger ----
+// The recorded selection: image offset + original length + original bytes
+// (copied while raw). The trigger rebuilds each site from these bytes, so it
+// never depends on what the UD2 rewrite left behind.
+typedef struct { uint32_t start; uint8_t olen; uint8_t navail; uint8_t orig[15]; } JsiDeferSite;
+static JsiDeferSite g_defer_sites[JSI_MAX_SITES];
+static size_t g_defer_ns;
+// Commits one fast site: writes E9 rel32 (+CC pad) over [site, site+olen).
+// live=1 (Windows-only, game running): RWX only the site's own page(s) and
+// only if every touched page is already executable (a data-segment match must
+// never be "restored" to RX), tail-first/E9-last so a racing fetch only ever
+// sees the previous bytes (UD2: faults safely into the emulator) or a complete
+// jmp, then restore + flush. Returns 1 on success, 0 when the site must stay
+// on the fault path. Same rules as the boot scan's live branch; the boot scan
+// itself is intentionally untouched (parked must keep working).
+static int jsi_commit_site(uint8_t *site, size_t olen, int32_t r32, int live) {
+#if !defined(_WIN32)
+    (void)live; // deferred live-patching is Windows-only; plain write below
+#else
+    DWORD saved[2] = {0, 0};
+    uintptr_t live_pages[2] = {0, 0};
+    int live_np = 0, live_ok = 1;
+    if (live) {
+        SIZE_T pg = (SIZE_T)os_page_size();
+        uintptr_t pa = (uintptr_t)site & ~(uintptr_t)(pg - 1);
+        uintptr_t pb = (uintptr_t)(site + olen - 1) & ~(uintptr_t)(pg - 1);
+        for (uintptr_t p = pa; ; p += pg) {
+            MEMORY_BASIC_INFORMATION mi;
+            if (!VirtualQuery((LPCVOID)p, &mi, sizeof mi) ||
+                !(mi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                                 PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+                live_ok = 0;
+                break;
+            }
+            if (p == pa) { live_pages[0] = p; saved[0] = mi.Protect; live_np = 1; }
+            else if (live_np == 1) { live_pages[1] = p; saved[1] = mi.Protect; live_np = 2; }
+            else { live_ok = 0; break; } // >2 pages for <=15 B: refuse, don't guess
+            if (p == pb) break;
+        }
+        for (int k = 0; k < live_np && live_ok; ++k) {
+            DWORD op = 0;
+            if (!VirtualProtect((LPVOID)live_pages[k], pg, PAGE_EXECUTE_READWRITE, &op))
+                live_ok = 0;
+        }
+        if (!live_ok) {
+            for (int k = 0; k < live_np; ++k) {
+                DWORD op = 0;
+                VirtualProtect((LPVOID)live_pages[k], pg, saved[k], &op);
+            }
+            return 0;
+        }
+        // The JIT block for this site was already emitted by the caller;
+        // flush it visible BEFORE the E9 byte lands.
+        FlushInstructionCache(GetCurrentProcess(), NULL, 0);
+    }
+#endif
+    memcpy(site + 1, &r32, 4);
+    memset(site + 5, 0xCC, olen - 5);
+    site[0] = 0xE9;
+#ifdef _WIN32
+    if (live) {
+        SIZE_T pg = (SIZE_T)os_page_size();
+        for (int k = 0; k < live_np; ++k) {
+            DWORD op = 0;
+            VirtualProtect((LPVOID)live_pages[k], pg, saved[k], &op);
+        }
+        FlushInstructionCache(GetCurrentProcess(), NULL, 0); // jmp now visible; block already was
+    }
+#endif
+    return 1;
+}
+// Boot-time scan in record-only mode: same decode/class/skip/backwalk/build
+// gates as jsi_fast_scan_patch (last_end is simulated so the selection matches
+// the boot scan exactly), but writes NOTHING: it saves {start, olen, bytes}
+// for the trigger. `jit`/`jit_cap` are the FULL buffer; future block addresses
+// are computed against JIT+DEFER_JIT_BASE exactly as the trigger will use them.
+static size_t jsi_fast_record_sites(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap,
+                                    int need_lz, int need_tz) {
+    g_defer_ns = 0;
+    size_t cap2 = (jit_cap > DEFER_JIT_BASE) ? jit_cap - DEFER_JIT_BASE : 0;
+    uint8_t *jit2 = jit + DEFER_JIT_BASE;
+    size_t used2 = 0, recorded = 0, rejected = 0, scanned = 0, skipped = 0;
+    size_t last_end = 0;
+    int trace = getenv("JSTARS_LZCNT_TRACE") != 0;
+    uint8_t scratch[2048];
+    if (cap2 <= 4096) {
+        rt_logf("LZCNT fast path: deferred record: no JIT room, nothing recorded");
+        return 0;
+    }
+    for (size_t i = 0; i + 4 <= image_bytes; ++i) {
+        if (image[i] != 0xF3) continue;
+        size_t n = image_bytes - i < 15 ? image_bytes - i : 15;
+        char mn[16] = {0}; size_t len = 0;
+        if (!jsi_decode(image + i, n, mn, sizeof mn, &len)) continue;
+        if (strcmp(mn, "LZCNT") && strcmp(mn, "TZCNT")) continue;
+        if (!((!strcmp(mn, "LZCNT") && need_lz) || (!strcmp(mn, "TZCNT") && need_tz))) continue;
+        ++scanned;
+        if (jsi_lzcnt_skipped(i)) {
+            ++skipped;
+            if (trace) rt_logf("LZCNT site %#zx: skipped (JSTARS_LZCNT_SKIP)", i);
+            continue;
+        }
+        size_t start = i;
+        while (start > last_end && start > 0 && (i - start) < 4 && jsi_is_prefix_byte(image[start - 1]))
+            --start;
+        uint8_t *site = image + start;
+        size_t navail = image_bytes - start < 15 ? image_bytes - start : 15;
+        size_t a = (used2 + 15) & ~(size_t)15;
+        if (a >= cap2) { rt_logf("LZCNT fast path: deferred record: code area full"); break; }
+        size_t olen = 0;
+        size_t nb = jsi_fast_build_lzcnt(scratch, sizeof scratch, (uint64_t)(uintptr_t)(jit2 + a),
+                                         site, navail, (uint64_t)(uintptr_t)site, &olen);
+        int64_t rel = (int64_t)(uintptr_t)(jit2 + a) - (int64_t)(uintptr_t)(site + 5);
+        int ok = nb && olen >= 5 && rel >= INT32_MIN && rel <= INT32_MAX;
+        if (trace) {
+            size_t hb = olen ? olen : (navail < 9 ? navail : 9);
+            char hex[46]; size_t hl = 0;
+            for (size_t b = 0; b < hb && hl + 3 < sizeof hex; ++b)
+                hl += (size_t)snprintf(hex + hl, sizeof hex - hl, "%s%02x", b ? " " : "", site[b]);
+            if (start == i)
+                rt_logf("LZCNT site %#zx: %s (len %u) -> %s (deferred record)", i, hex,
+                        (unsigned)(olen ? olen : n), ok ? "recorded" : "fault handler");
+            else
+                rt_logf("LZCNT site %#zx (start %#zx): %s (len %u) -> %s (deferred record)", i, start, hex,
+                        (unsigned)(olen ? olen : navail), ok ? "recorded" : "fault handler");
+        }
+        if (!ok) { ++rejected; continue; }
+        if (g_defer_ns >= JSI_MAX_SITES || olen > 15 || navail > 15) { ++rejected; continue; }
+        JsiDeferSite *d = &g_defer_sites[g_defer_ns++];
+        d->start = (uint32_t)start; d->olen = (uint8_t)olen; d->navail = (uint8_t)navail;
+        memcpy(d->orig, site, navail);
+        if (navail < 15) memset(d->orig + navail, 0, 15 - navail);
+        ++recorded;
+        used2 = a + nb;
+        last_end = start + olen;
+    }
+    rt_logf("LZCNT fast path: recorded %u of %u site(s) for deferred arming (%u stay on the fault handler, %u skipped); boot stays parked",
+            (unsigned)recorded, (unsigned)scanned, (unsigned)rejected, (unsigned)skipped);
+    return recorded;
+}
+// Trigger path: rebuilds each RECORDED site into jit (the JIT+0x8000 window,
+// used_in-relative exactly like the append variant) and live-patches it.
+// need_lz/need_tz are rechecked by the caller; the saved selection was already
+// filtered at boot. Any site that no longer rebuilds identically is refused
+// (stays on UD2/fault) rather than patched half-right.
+static size_t jsi_fast_patch_recorded(uint8_t *image, size_t image_bytes, uint8_t *jit, size_t jit_cap,
+                                      size_t used_in, int need_lz, int need_tz, size_t *used_out, int live) {
+    (void)need_lz; (void)need_tz;
+    size_t used = used_in, patched = 0, refused = 0;
+    int trace = getenv("JSTARS_LZCNT_TRACE") != 0;
+    for (size_t k = 0; k < g_defer_ns; ++k) {
+        size_t start = g_defer_sites[k].start, olen = g_defer_sites[k].olen;
+        if (start + olen > image_bytes || olen < 5 || olen > 15) { ++refused; continue; }
+        uint8_t *site = image + start;
+        size_t a = (used + 15) & ~(size_t)15;
+        if (a >= jit_cap) { rt_logf("LZCNT fast path: deferred code area full"); break; }
+        size_t ob = 0;
+        size_t nb = jsi_fast_build_lzcnt(jit + a, jit_cap - a, (uint64_t)(uintptr_t)(jit + a),
+                                         g_defer_sites[k].orig, g_defer_sites[k].navail,
+                                         (uint64_t)(uintptr_t)site, &ob);
+        int64_t rel = (int64_t)(uintptr_t)(jit + a) - (int64_t)(uintptr_t)(site + 5);
+        int ok = nb && ob == olen && rel >= INT32_MIN && rel <= INT32_MAX;
+        if (!ok) {
+            ++refused;
+            if (trace) rt_logf("LZCNT site %#zx (deferred): rebuild mismatch, stays on the fault handler", start);
+            continue;
+        }
+        if (!jsi_commit_site(site, olen, (int32_t)rel, live)) {
+            ++refused;
+            if (trace) rt_logf("LZCNT site %#zx: skipped (live page not executable)", start);
+            continue;
+        }
+        used = a + nb;
+        ++patched;
+    }
+    if (used_out) *used_out = used;
+    (void)refused;
+    return patched;
 }
 
 // Thread-local fault RIP for RIP-relative resolution inside jsi_emulate.
@@ -893,4 +1636,3 @@ int jsi_handle_fault(const struct OsFault *f) {
 #endif
     return 1;
 }
-
