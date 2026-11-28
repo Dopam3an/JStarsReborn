@@ -12,9 +12,9 @@ No game files, keys, firmware or decryption tools are included or downloaded. Th
 > Provided as is, without warranty. Read the full [DISCLAIMER.md](DISCLAIMER.md).
 
 **State (0.5.4, pre-release):** on the owner's Windows 11 PC the game boots, shows the title, creates and loads its own
-save data, and runs the menus and Free Battle matches, driven by scripted test input and by a live controller. Movies are
-skipped (no decoder) and trophies are an empty set. Whether it plays well and sounds right has **not** been confirmed by a
-human tester yet. See [CHANGELOG.md](CHANGELOG.md) for the full list of known issues, and
+save data (auto-save confirmed working), and runs the menus and Free Battle matches with a live controller. Movies play
+(FFmpeg decoder; opening movie verified working) and trophies are an empty set. The 60 fps and auto-fps modes have been
+playtested for hours with no crashes; see below. See [CHANGELOG.md](CHANGELOG.md) for the full list of known issues, and
 [docs/RELEASE_NOTES_0.5.4.md](docs/RELEASE_NOTES_0.5.4.md), [0.5.3](docs/RELEASE_NOTES_0.5.3.md) and [0.5.2](docs/RELEASE_NOTES_0.5.2.md) for what changed after the 0.5.1 playtest.
 
 > **Display:** smoother frame pacing (1 ms timer resolution), borderless fullscreen (Alt+Enter / F11), and an experimental
@@ -26,10 +26,12 @@ human tester yet. See [CHANGELOG.md](CHANGELOG.md) for the full list of known is
 
 > **Saves:** the launcher's Saves page imports a save (file or folder), unlocks every character in one click, and restores backups.
 
-> **60 fps (experimental):** the launcher's Settings page has a "60 fps" option. It sets the game's own engine rate to 60 and its fixed
-> 30 Hz timing constants for 60, only after checking the game build. In a scripted 6-minute Free Battle the game held 60 fps and the battle
-> timer ran in real time; some animations or effects may still be off. 120 fps is not offered (the game's timers cannot run exactly at
-> 120); the plan is 60 fps plus frame generation. See [docs/reverse-engineering/NATIVE_60_EXPERIMENT.md](docs/reverse-engineering/NATIVE_60_EXPERIMENT.md).
+> **60 fps and Auto fps:** the launcher's Settings page has "60 fps" and "Auto fps" options. The 60 fps mode sets the
+> game's own engine rate to 60 with a parity-gated visual updater, so menus, attacks and effects run at normal speed
+> (verified in multi-hour playtests; locomotion, clock, audio, video and saves are unaffected). Auto fps follows the
+> scene load instead (60 in light scenes, lower but smooth where the GPU binds). The LZCNT fast path for pre-Haswell
+> CPUs (Ivy Bridge and older) applies automatically after the intro. See
+> [docs/reverse-engineering/NATIVE_60_EXPERIMENT.md](docs/reverse-engineering/NATIVE_60_EXPERIMENT.md).
 
 > **Online play is still in testing.** It is peer-to-peer (no server) and off by default: turn it on in the launcher's
 > **Online** page. A host can open its ports with UPnP and share a room code; players on the same network or with the code
