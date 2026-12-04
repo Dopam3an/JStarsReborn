@@ -30,6 +30,7 @@ struct Settings {
     bool upnp = true;                   // ask the router to open the two UDP ports (online.hpp)
     std::string lobby_peers;            // friends' room codes or addresses, as typed (comma-separated)
     int frame_rate = 30;                // 30 (the game's own) or 60 (experimental: runtime --frame-rate 60)
+    bool frame_rate_auto = false;       // dynamic engine rate following measured fps (experimental: runtime --frame-rate auto)
     bool fullscreen = false;            // borderless fullscreen on the monitor (runtime --fullscreen; Alt+Enter / F11 switch in game)
     bool widescreen = false;            // experimental Hor+ widescreen for monitors wider than 16:9 (runtime --widescreen)
     bool match_refresh = true;          // fullscreen only: monitor at a multiple of 60 Hz while playing (runtime --match-refresh)

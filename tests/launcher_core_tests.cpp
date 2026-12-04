@@ -53,6 +53,9 @@ int main(int argc, char** argv) {
         write(scratch / "fps-bad.ini", "frame_rate=120\n");
         std::vector<std::string> fn;
         CHECK(load_settings(scratch / "fps-bad.ini", &fn).frame_rate == 30 && !fn.empty(), "an unsupported frame rate falls back to 30 and is reported");
+        Settings a; a.frame_rate_auto = true; save_settings(scratch / "auto.ini", a);
+        CHECK(load_settings(scratch / "auto.ini", nullptr).frame_rate_auto, "auto fps round trips");
+        CHECK(!load_settings(scratch / "missing.ini", nullptr).frame_rate_auto, "auto fps is off by default");
     }
     // game folder
     CHECK(check_game_folder("").status == GameStatus::NotChosen, "no folder chosen");

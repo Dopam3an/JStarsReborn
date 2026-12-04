@@ -105,7 +105,87 @@ void os_free_aligned(void* p) { _aligned_free(p); }
 
 static void (*g_cb)(const OsFault*);
 static int (*g_prehook)(const OsFault*);
-
+static int (*g_isa_hook)(const OsFault*);
+// ---- data watchpoint state (declared here: veh() below uses it) ----
+static uintptr_t g_watch_addr;
+static uintptr_t g_watch_addr2; // JSTARS_WATCH_ADDR2: second data watchpoint (C1: [rdi] + [rdi+0x40] at once)
+static DWORD g_watch_rw = 3; // DR7 RW0 field: 1 = write-only, 3 = read/write
+static LONG g_watch_hits;
+static DWORD g_watch_armed[256];
+static int g_watch_narmed;
+static void os_watch_init(void);
+static int g_watch_oneshot; // JSTARS_WATCH_ONESHOT=1: first hit per thread only (no TF step)
+// VEH runs on the faulting thread: it must not call fprintf (a frozen run was
+// observed right after a hit was logged from inside the handler). Hits are
+// captured into a lock-free ring and printed by a normal thread.
+// v14: adds r8 (C1 has r8==rdi; parked must print it too), the firing watch
+// address (two data slots now), and a 12-slot stack (the C1 caller lives at
+// stack[5]/[11]; 4 slots could never name it).
+typedef struct { DWORD64 rip, rsp, rax, rcx, rdx, rsi, rdi, r8, mem, waddr, st0, st1, st2, st3, st4, st5, st6, st7, st8, st9, st10, st11; DWORD tid; LONG n; DWORD kind; DWORD64 m0, m40; } WatchHit;
+#define WATCH_RING 1024
+static WatchHit g_watch_ring[WATCH_RING];
+static LONG g_watch_wseq;    // producer: slots reserved (monotonic)
+static LONG g_watch_wdone;   // consumer: slots printed (logger thread only)
+static LONG g_watch_dropped; // genuinely overwritten slots (burst)
+static HANDLE g_watch_evt;
+#define CODEBP_MAX 8
+// Execution breakpoints via debug registers (reviewer v13: replaces the retired
+// INT3 codebp, which correlated with a battle-entry wedge without ever firing).
+// JSTARS_CODEBP RVAs arm DRn EXECUTE breakpoints (RW=00): no guest byte is
+// touched, no page protection is changed. Slot map is STABLE: slot 0 = data
+// watch (if armed), exec site j -> slot (watch ? 1+j : j). Sites past DR3 stay
+// unarmed (logged). Global oneshot per site: after a site fires it is not armed
+// on later threads (threads armed before the fire may each report once:
+// bounded by the thread count, and it names the thread).
+static struct { uintptr_t host; int fired; } g_codebp[CODEBP_MAX];
+static int g_codebp_n;
+void os_codebp_add(uintptr_t host_addr) {
+    if (g_codebp_n < CODEBP_MAX) { g_codebp[g_codebp_n].host = host_addr; g_codebp[g_codebp_n].fired = 0; ++g_codebp_n; }
+}
+// ---- VEH fixup for the 0x222f5 husk (reviewer v15: no trampoline) ----
+// (forward decl: the logger thread is defined further down)
+static DWORD WINAPI watch_log_main(LPVOID p);
+// Masking, not a fix: the faulting instruction re-runs with rcx pointed at a
+// static 64 KiB zero page, so it adds zeros and the post-clamp code decides.
+// If the game reaches the title, the husk was benign.
+static uintptr_t g_nullfix_base; // guest image base (loader sets it once known)
+static uintptr_t g_nullfix_rvas[4];
+static int g_nullfix_n;
+static LONG g_nullfix_hits;
+static uint8_t g_nullfix_zero[65536]; // all-zero page; guest reads zeros through it
+void os_nullfix_set_base(uintptr_t image_base) { g_nullfix_base = image_base; }
+static void os_nullfix_log_start(void) {
+    // The VEH handler never calls fprintf (a frozen run was attributed to it):
+    // reuse the deferred watch ring + logger thread. Start them if the
+    // watch/codebp probes did not.
+    if (!g_watch_evt) {
+        g_watch_evt = CreateEventW(NULL, FALSE, FALSE, NULL);
+        HANDLE l = CreateThread(NULL, 1 << 20, watch_log_main, NULL, 0, NULL);
+        if (l) CloseHandle(l);
+    }
+}
+static void os_nullfix_init(void) {
+    const char* e = getenv("JSTARS_NULLFIX");
+    if (!e || !*e || strcmp(e, "0") == 0) return;
+    if (!getenv("JSTARS_LZCNT_FASTPATH")) {
+        rt_logf("nullfix: off (tied to JSTARS_LZCNT_FASTPATH; set both to experiment)");
+        return;
+    }
+    if (strcmp(e, "1") == 0) {
+        g_nullfix_rvas[0] = 0x222f5; g_nullfix_rvas[1] = 0x22320; g_nullfix_n = 2;
+    } else {
+        char tmp[128]; snprintf(tmp, sizeof tmp, "%s", e);
+        for (char* tok = strtok(tmp, ",; "); tok && g_nullfix_n < 4; tok = strtok(NULL, ",; "))
+            g_nullfix_rvas[g_nullfix_n++] = (uintptr_t)strtoull(tok, NULL, 0);
+    }
+    if (!g_nullfix_n) return;
+    (void)g_nullfix_zero[sizeof g_nullfix_zero - 1]; // keep the page committed
+    os_nullfix_log_start();
+    rt_logf("nullfix: armed %d site(s) (VEH fixup rcx==0 -> zero page, opt-in, masking only)", g_nullfix_n);
+}
+static int watch_ndata(void) { return (g_watch_addr ? 1 : 0) + (g_watch_addr2 ? 1 : 0); }
+static uintptr_t watch_data_addr(int idx) { return idx == 0 ? g_watch_addr : g_watch_addr2; }
+static int codebp_slot(int j) { int s = watch_ndata() + j; return s < 4 ? s : -1; }
 // "module+0xRVA" for an address inside a loaded module (the host exe or a DLL); plain pointer otherwise.
 static const char* where_host(uintptr_t a, char* out, size_t n) {
     HMODULE m = NULL;
@@ -146,6 +226,68 @@ static LONG WINAPI unhandled_filter(EXCEPTION_POINTERS* e) {
 }
 static LONG CALLBACK veh(EXCEPTION_POINTERS* e) {
     DWORD c = e->ExceptionRecord->ExceptionCode;
+    if (c == EXCEPTION_SINGLE_STEP && (g_watch_addr || g_codebp_n)) {
+        // DR0-DR3 breakpoint (data watch and/or DR-execute codebp). Every set
+        // B-bit is attributed through the STABLE slot map (slot 0 = data watch
+        // when armed, else exec sites in order); foreign DR hits are ignored.
+        // Capture only: the logger thread prints (fprintf from exception
+        // context froze a run). Slot k is written exactly once, by the
+        // producer that reserved it with n == k+1, so the logger validates
+        // wh.n == done+1 and waits on torn slots.
+        CONTEXT* x = e->ContextRecord;
+        DWORD64 pending = x->Dr6 & 0xFu; // B0..B3 (LE/BS handled below)
+        if (pending) {
+            for (int i = 0; i < 4; ++i) {
+                if (!(pending & ((DWORD64)1 << i))) continue;
+                int ndata = watch_ndata();
+                int is_data = (i < ndata);
+                int site = is_data ? -1 : (i - ndata);
+                if (!is_data && (site < 0 || site >= g_codebp_n)) continue; // not ours
+                if (!is_data) g_codebp[site].fired = 1; // global oneshot: later threads skip it
+                LONG n = InterlockedIncrement(&g_watch_hits);
+                LONG slot = InterlockedIncrement(&g_watch_wseq) - 1;
+                WatchHit* wh = &g_watch_ring[(DWORD)slot % WATCH_RING];
+                wh->rip = is_data ? (DWORD64)x->Rip : (DWORD64)g_codebp[site].host;
+                wh->rsp = x->Rsp; wh->rax = x->Rax; wh->rcx = x->Rcx;
+                wh->rdx = x->Rdx; wh->rsi = x->Rsi; wh->rdi = x->Rdi; wh->r8 = x->R8;
+                wh->tid = GetCurrentThreadId();
+                if (is_data) {
+                    wh->kind = 0; // data watchpoint (ring slots are reused: clear kind)
+                    wh->waddr = (DWORD64)watch_data_addr(i);
+                    wh->mem = 0; os_safe_read(&wh->mem, (const void*)wh->waddr, sizeof wh->mem);
+                } else {
+                    wh->kind = 1; // execution breakpoint: same "watch: bp #" line as the retired INT3 probe
+                    wh->m0 = 0; os_safe_read(&wh->m0, (const void*)x->Rdi, sizeof wh->m0);
+                    wh->m40 = 0; os_safe_read(&wh->m40, (const void*)(x->Rdi + 0x40), sizeof wh->m40);
+                    wh->mem = (DWORD64)g_codebp[site].host;
+                    wh->waddr = 0;
+                }
+                uintptr_t st[12] = {0}; os_safe_read(st, (const void*)x->Rsp, sizeof st);
+                wh->st0 = st[0]; wh->st1 = st[1]; wh->st2 = st[2]; wh->st3 = st[3];
+                wh->st4 = st[4]; wh->st5 = st[5]; wh->st6 = st[6]; wh->st7 = st[7];
+                wh->st8 = st[8]; wh->st9 = st[9]; wh->st10 = st[10]; wh->st11 = st[11];
+                MemoryBarrier(); // publish fields before n (logger validates wh.n)
+                wh->n = n; // last: publishes the slot
+                if (g_watch_evt) SetEvent(g_watch_evt);
+                if (is_data) {
+                    x->Dr7 &= ~((DWORD64)1 << (2 * i)); // Ln off on this thread (firing slot only)...
+                    if (!g_watch_oneshot) x->EFlags |= 0x100; // ...or step once over it
+                } else {
+                    x->Dr7 &= ~((DWORD64)1 << (2 * i)); // clear Ln: this slot stays off here
+                }
+            }
+            x->Dr6 = 0;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        if (x->Dr6 & (1 << 14)) { // BS: our single step finished, re-arm
+            // Re-arm every data slot (one or two); exec slots stay one-shot.
+            for (int d = 0; d < watch_ndata(); ++d) x->Dr7 |= (DWORD64)1 << (2 * d);
+            x->EFlags &= ~0x100u;
+            x->Dr6 = 0;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // not ours: fall through to the normal first-chance path below
+    }
     // Exceptions that are not guest faults are only reported (first 64), never handled here: the host's own
     // C++ exceptions (code 0x20474343 'GCC'), SEH status codes, and so on. Debugger traffic is skipped.
     static LONG reported;
@@ -160,6 +302,36 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS* e) {
     CONTEXT* x = e->ContextRecord;
     OsFault f = {0};
     f.signal = (int)c;
+    // Reviewer v15 VEH fixup (masking, not a fix): a read fault at a
+    // registered husk site with rcx==0 and a tiny fault address gets rcx
+    // pointed at the static zero page and the instruction re-runs adding
+    // zeros. No fprintf here (deferred ring, kind 2); no guest byte touched.
+    if (c == EXCEPTION_ACCESS_VIOLATION && g_nullfix_n && g_nullfix_base &&
+        e->ExceptionRecord->NumberParameters >= 2 &&
+        e->ExceptionRecord->ExceptionInformation[0] == 0 &&
+        (uintptr_t)e->ExceptionRecord->ExceptionInformation[1] < 0x1000 &&
+        x->Rcx == 0) {
+        for (int k = 0; k < g_nullfix_n; ++k) {
+            if ((uintptr_t)x->Rip == g_nullfix_base + g_nullfix_rvas[k]) {
+                x->Rcx = (DWORD64)(uintptr_t)g_nullfix_zero;
+                LONG n = InterlockedIncrement(&g_nullfix_hits);
+                LONG slot = InterlockedIncrement(&g_watch_wseq) - 1;
+                WatchHit* wh = &g_watch_ring[(DWORD)slot % WATCH_RING];
+                wh->kind = 2; wh->rip = x->Rip; wh->rsp = x->Rsp; wh->rax = x->Rax;
+                wh->rcx = 0; wh->rdx = x->Rdx; wh->rsi = x->Rsi; wh->rdi = x->Rdi;
+                wh->r8 = x->R8; wh->tid = GetCurrentThreadId();
+                wh->mem = (DWORD64)g_nullfix_rvas[k];
+                wh->waddr = (DWORD64)(uintptr_t)e->ExceptionRecord->ExceptionInformation[1];
+                wh->m0 = wh->m40 = 0;
+                wh->st0 = wh->st1 = wh->st2 = wh->st3 = wh->st4 = wh->st5 = 0;
+                wh->st6 = wh->st7 = wh->st8 = wh->st9 = wh->st10 = wh->st11 = 0;
+                MemoryBarrier(); // publish fields before n (logger validates)
+                wh->n = n; // last: publishes the slot
+                if (g_watch_evt) SetEvent(g_watch_evt);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+    }
     if ((c == EXCEPTION_ACCESS_VIOLATION || c == EXCEPTION_IN_PAGE_ERROR) && e->ExceptionRecord->NumberParameters >= 2) {
         f.code = (int)e->ExceptionRecord->ExceptionInformation[0];
         f.address = (uintptr_t)e->ExceptionRecord->ExceptionInformation[1];
@@ -167,8 +339,10 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS* e) {
     f.rip = (uintptr_t)x->Rip; f.rsp = (uintptr_t)x->Rsp;
     uint64_t g[16] = {x->Rax, x->Rcx, x->Rdx, x->Rbx, x->Rsp, x->Rbp, x->Rsi, x->Rdi, x->R8, x->R9, x->R10, x->R11, x->R12, x->R13, x->R14, x->R15};
     memcpy(f.gpr, g, sizeof g);
+    f.rflags = (uint64_t)x->EFlags;
     f.native = e;
     if (c == EXCEPTION_ACCESS_VIOLATION && g_prehook && g_prehook(&f)) return EXCEPTION_CONTINUE_EXECUTION;
+    if (c == EXCEPTION_ILLEGAL_INSTRUCTION && g_isa_hook && g_isa_hook(&f)) return EXCEPTION_CONTINUE_EXECUTION;
     g_cb(&f);
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -176,12 +350,213 @@ void os_install_fault_handler(void (*cb)(const OsFault*)) {
     g_cb = cb;
     AddVectoredExceptionHandler(1, veh);
     SetUnhandledExceptionFilter(unhandled_filter);
+    os_watch_init(); // watch/codebp probes: no-op when both envs unset
+    os_nullfix_init(); // VEH husk fixup: no-op unless JSTARS_NULLFIX is set
 }
 void os_set_fault_prehook(int (*hook)(const OsFault*)) { g_prehook = hook; }
+void os_set_isa_prehook(int (*hook)(const OsFault*)) { g_isa_hook = hook; }
+// ---- data watchpoint (reviewer step 2: hunt the producer) ------------------------------------------------
+// JSTARS_WATCH_ADDR=0x... (+ optional JSTARS_WATCH_ADDR2=0x...) arms hardware
+// data breakpoints (DR0/DR1, 8 bytes each) on every thread of the process and
+// logs each access with the accessor RIP, then continues. Deviation from the
+// proposed PAGE_GUARD: a guard page faults on EVERY access to the whole 4 KiB
+// page (a hot heap page = re-arm storm); a debug-register watchpoint is
+// byte-precise and costs nothing until it fires. Debug registers are ring-0
+// only, so threads are armed from a watchdog thread via SuspendThread +
+// SetThreadContext (never from the thread itself). JSTARS_WATCH_MODE=w
+// (writes only: the producer hunt) or rw (default: reads and writes; the known
+// consumer read also fires, which validates that the address is the right one
+// in this build). First 16 hits log in full, then 1/1024 + total.
+// JSTARS_WATCH_ONESHOT=1: first hit per thread only (stays disarmed, no TF
+// single-step at all: isolates the TF path if a run freezes on a hit). Leave
+// it UNSET (log-and-continue) for the C1 producer hunt: every write must trap.
+// JSTARS_WATCH_ADDR2 lets one run watch [rdi] and [rdi+0x40] together (C1:
+// 0x8bf0e3de8 + 0x8bf0e3e28, deterministic across runs).
+// JSTARS_CODEBP=0xRVA,...: EXECUTION breakpoints on fetch (reviewer v13,
+// replaces the retired INT3 codebp). Same DR machinery, RW=00, no guest byte
+// touched, no page reopened; slot map stable (data watches take slots 0..ndata-1,
+// site j -> slot (ndata+j)); sites past DR3 stay unarmed (init logs it);
+// global oneshot per site (a thread armed before the fire may still report
+// once). Positive control: C1 + CODEBP=0x222f1 must print "watch: bp #" right
+// before the usual crash; silence there means the probe is blind, not T1.
+// Logging is deferred: the VEH handler only captures into a lock-free ring
+// (fprintf from exception context froze a run) and a logger thread prints.
+#include <tlhelp32.h>
+static DWORD64 watch_build_dr7(void) {
+    DWORD64 d7 = 0;
+    for (int d = 0; d < watch_ndata(); ++d) // data slots: DRd 8B, same MODE (w|rw) for both
+        d7 |= (DWORD64)1 << (2 * d) | ((DWORD64)g_watch_rw << (16 + 4 * d)) | ((DWORD64)2 << (18 + 4 * d));
+    for (int j = 0; j < g_codebp_n; ++j) {
+        if (g_codebp[j].fired) continue; // global oneshot: later threads skip it
+        int s = codebp_slot(j);
+        if (s < 0) continue; // past DR3: left unarmed (logged at init)
+        d7 |= (DWORD64)1 << (2 * s); // Ln; RW=00 execute, LEN=00
+    }
+    return d7;
+}
+static void watch_apply_dr(CONTEXT* c) {
+    // Only our own slots are written; a debugger's foreign DRs are left alone.
+    // Dr0..Dr3 are contiguous DWORD64s.
+    if (g_watch_addr) c->Dr0 = (DWORD64)g_watch_addr;
+    if (g_watch_addr2) *(&c->Dr0 + (g_watch_addr ? 1 : 0)) = (DWORD64)g_watch_addr2;
+    for (int j = 0; j < g_codebp_n; ++j) {
+        if (g_codebp[j].fired) continue;
+        int s = codebp_slot(j);
+        if (s < 0) continue;
+        *(&c->Dr0 + s) = (DWORD64)g_codebp[j].host;
+    }
+    c->Dr7 |= watch_build_dr7();
+    c->Dr6 = 0;
+}
+static int watch_known(DWORD tid) { for (int i = 0; i < g_watch_narmed; ++i) if (g_watch_armed[i] == tid) return 1; return 0; }
+static void watch_arm_thread(DWORD tid) {
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid);
+    if (!h) return;
+    if (SuspendThread(h) == (DWORD)-1) { CloseHandle(h); return; }
+    CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    if (GetThreadContext(h, &c)) {
+        watch_apply_dr(&c);
+        if (SetThreadContext(h, &c)) {
+            if (g_watch_narmed < 256) g_watch_armed[g_watch_narmed++] = tid;
+            int nexe = 0; for (int j = 0; j < g_codebp_n; ++j) if (!g_codebp[j].fired && codebp_slot(j) >= 0) ++nexe;
+            rt_logf("watch: armed thread %lu (data 0x%llx/0x%llx, exec sites armed=%d)", (unsigned long)tid, (unsigned long long)g_watch_addr, (unsigned long long)g_watch_addr2, nexe);
+        }
+    }
+    ResumeThread(h);
+    CloseHandle(h);
+}
+static DWORD WINAPI watch_dog(LPVOID p) {
+    (void)p;
+    DWORD self = GetCurrentThreadId();
+    DWORD me = GetCurrentProcessId();
+    for (;;) {
+        // drop dead TIDs first (Windows reuses thread IDs: a recycled TID of a
+        // dead thread must not block re-arming its new owner).
+        for (int i = 0; i < g_watch_narmed; ) {
+            HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, g_watch_armed[i]);
+            if (h) { CloseHandle(h); ++i; }
+            else g_watch_armed[i] = g_watch_armed[--g_watch_narmed];
+        }
+        HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (s != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 t; t.dwSize = sizeof t;
+            if (Thread32First(s, &t)) do {
+                if (t.th32OwnerProcessID == me && t.th32ThreadID != self && !watch_known(t.th32ThreadID))
+                    watch_arm_thread(t.th32ThreadID);
+            } while (Thread32Next(s, &t));
+            CloseHandle(s);
+        }
+        Sleep(500);
+    }
+    return 0;
+}
+static DWORD WINAPI watch_log_main(LPVOID p) {
+    (void)p;
+    int retry = 0;
+    for (;;) {
+        WaitForSingleObject(g_watch_evt, INFINITE);
+        for (;;) {
+            LONG done = g_watch_wdone, seq = g_watch_wseq;
+            if (done >= seq) { retry = 0; break; }
+            WatchHit wh = g_watch_ring[(DWORD)done % WATCH_RING];
+            if (wh.n != done + 1) {
+                // slot reserved but not yet published (producer preempted), or
+                // genuinely overwritten by a >1024 burst. Wait a few wakeups,
+                // then skip and count it.
+                if (++retry < 50) break;
+                g_watch_dropped++; g_watch_wdone = done + 1; retry = 0;
+                continue;
+            }
+            retry = 0;
+            g_watch_wdone = done + 1;
+            LONG n = wh.n;
+            // v14: first 16 hits in full (C1 write-watch wants rip+stack of the
+            // writers), then 1/1024 + total.
+            if (n <= 16 || (n & 1023) == 0) {
+                if (wh.kind == 1) {
+                    // execution breakpoint ("watch: bp #"): addr = the site that
+                    // fired (wh.mem), not the data-watch address.
+                    DWORD64 ba = wh.mem ? wh.mem : (DWORD64)g_watch_addr;
+                    rt_logf("watch: bp #%ld addr=0x%llx rip=0x%llx rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rsi=0x%llx rdi=0x%llx r8=0x%llx [rdi]=0x%llx [rdi+0x40]=0x%llx tid=%lu",
+                            n, (unsigned long long)ba, (unsigned long long)wh.rip, (unsigned long long)wh.rsp,
+                            (unsigned long long)wh.rax, (unsigned long long)wh.rcx, (unsigned long long)wh.rdx,
+                            (unsigned long long)wh.rsi, (unsigned long long)wh.rdi, (unsigned long long)wh.r8,
+                            (unsigned long long)wh.m0, (unsigned long long)wh.m40, (unsigned long)wh.tid);
+                } else if (wh.kind == 2) {
+                    // VEH fixup ("nullfix: #"): the husk site re-ran with rcx
+                    // pointed at the zero page (masking, not a fix).
+                    rt_logf("nullfix: #%ld site=0x%llx rip=0x%llx (rcx was 0, fault addr 0x%llx -> zero page) rdi=0x%llx r8=0x%llx tid=%lu",
+                            n, (unsigned long long)wh.mem, (unsigned long long)wh.rip,
+                            (unsigned long long)wh.waddr, (unsigned long long)wh.rdi,
+                            (unsigned long long)wh.r8, (unsigned long)wh.tid);
+                } else {
+                    rt_logf("watch: hit #%ld addr=0x%llx by rip=0x%llx rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rsi=0x%llx rdi=0x%llx r8=0x%llx mem=0x%llx tid=%lu",
+                            n, (unsigned long long)wh.waddr, (unsigned long long)wh.rip, (unsigned long long)wh.rsp,
+                            (unsigned long long)wh.rax, (unsigned long long)wh.rcx, (unsigned long long)wh.rdx,
+                            (unsigned long long)wh.rsi, (unsigned long long)wh.rdi, (unsigned long long)wh.r8, (unsigned long long)wh.mem, (unsigned long)wh.tid);
+                }
+                if (wh.kind != 2) {
+                rt_logf("watch: stack 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx",
+                        (unsigned long long)wh.st0, (unsigned long long)wh.st1,
+                        (unsigned long long)wh.st2, (unsigned long long)wh.st3,
+                        (unsigned long long)wh.st4, (unsigned long long)wh.st5,
+                        (unsigned long long)wh.st6, (unsigned long long)wh.st7,
+                        (unsigned long long)wh.st8, (unsigned long long)wh.st9,
+                        (unsigned long long)wh.st10, (unsigned long long)wh.st11);
+                }
+            }
+        }
+        if (g_watch_dropped) { rt_logf("watch: dropped %ld slot(s) (burst overwrite)", g_watch_dropped); g_watch_dropped = 0; }
+    }
+    return 0;
+}
+static void os_watch_init(void) {
+    // The watchdog sweeps every 500 ms and arms every thread (present and
+    // future), so late-born guest threads are covered without touching the
+    // thread-start path: no self-suspend races, no DR clobbering of a
+    // debugger's own breakpoints. Windows of interest are seconds/minutes
+    // out; the first sweep lands long before any hit matters.
+    const char* e = getenv("JSTARS_WATCH_ADDR");
+    const char* e2 = getenv("JSTARS_WATCH_ADDR2");
+    const char* cb = getenv("JSTARS_CODEBP");
+    if ((!e || !*e) && (!e2 || !*e2) && (!cb || !*cb)) return;
+    if (e && *e) {
+    g_watch_addr = (uintptr_t)strtoull(e, NULL, 0);
+    }
+    if (e2 && *e2) {
+    g_watch_addr2 = (uintptr_t)strtoull(e2, NULL, 0);
+    }
+    if (g_watch_addr || g_watch_addr2) {
+    const char* md = getenv("JSTARS_WATCH_MODE");
+    g_watch_rw = (md && strcmp(md, "w") == 0) ? 1u : 3u;
+    const char* os = getenv("JSTARS_WATCH_ONESHOT");
+    g_watch_oneshot = (os && *os && strcmp(os, "0") != 0) ? 1 : 0;
+    }
+    if (!g_watch_addr && !g_watch_addr2 && !g_codebp_n) return; // neither probe active
+    g_watch_evt = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE l = CreateThread(NULL, 1 << 20, watch_log_main, NULL, 0, NULL);
+    if (l) CloseHandle(l);
+    if (g_watch_addr || g_watch_addr2)
+    rt_logf("watch: JSTARS_WATCH_ADDR=0x%llx ADDR2=0x%llx mode=%s %s (DR data watchpoints, deferred log)",
+            (unsigned long long)g_watch_addr, (unsigned long long)g_watch_addr2, g_watch_rw == 1 ? "w" : "rw",
+            g_watch_oneshot ? "oneshot" : "log-and-continue");
+    if (g_codebp_n) {
+        int armed = 0; for (int j = 0; j < g_codebp_n; ++j) if (!g_codebp[j].fired && codebp_slot(j) >= 0) ++armed;
+        rt_logf("codebp: %d site(s) via DR0-DR3 EXECUTE (%d armed; no guest byte touched, no page reopened)", g_codebp_n, armed);
+        if (armed < g_codebp_n) rt_logf("codebp: WARNING %d site(s) past DR3 left unarmed (4 debug registers)", g_codebp_n - armed);
+    }
+    HANDLE h = CreateThread(NULL, 1 << 20, watch_dog, NULL, 0, NULL);
+    if (h) CloseHandle(h);
+}
 size_t os_safe_read(void* dst, const void* src, size_t len) {
     SIZE_T got = 0;
     ReadProcessMemory(GetCurrentProcess(), src, dst, len, &got); // a partial copy is reported through got
     return (size_t)got;
+}
+size_t os_safe_write(void* dst, const void* src, size_t len) {
+    SIZE_T put = 0;
+    if (!WriteProcessMemory(GetCurrentProcess(), dst, src, len, &put)) return 0;
+    return (size_t)put;
 }
 
 // ---- files (Windows) ------------------------------------------------------------------------------------
@@ -512,6 +887,7 @@ void os_free_aligned(void* p) { free(p); }
 
 static void (*g_cb)(const OsFault*);
 static int (*g_prehook)(const OsFault*);
+static int (*g_isa_hook)(const OsFault*);
 static void handler(int sig, siginfo_t* si, void* ctx) {
     ucontext_t* uc = ctx;
     OsFault f = {0};
@@ -519,12 +895,17 @@ static void handler(int sig, siginfo_t* si, void* ctx) {
     f.rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP]; f.rsp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
     static const int idx[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
     for (int i = 0; i < 16; ++i) f.gpr[i] = (uint64_t)uc->uc_mcontext.gregs[idx[i]];
+    f.rflags = (uint64_t)uc->uc_mcontext.gregs[REG_EFL];
     f.native = uc;
     if (sig == SIGSEGV && g_prehook && g_prehook(&f)) return; // handled: the instruction is retried
+    if (sig == SIGILL && g_isa_hook && g_isa_hook(&f)) return; // emulated: RIP already advanced
     g_cb(&f);
     _exit(4);
 }
 void os_set_fault_prehook(int (*hook)(const OsFault*)) { g_prehook = hook; }
+void os_set_isa_prehook(int (*hook)(const OsFault*)) { g_isa_hook = hook; }
+void os_codebp_add(uintptr_t host_addr) { (void)host_addr; } // Windows-only
+void os_nullfix_set_base(uintptr_t image_base) { (void)image_base; } // Windows-only
 size_t os_safe_read(void* dst, const void* src, size_t len) {
     struct iovec l = {dst, len}, r = {(void*)src, len};
     ssize_t n = process_vm_readv(getpid(), &l, 1, &r, 1, 0);
@@ -540,8 +921,20 @@ size_t os_safe_read(void* dst, const void* src, size_t len) {
     }
     return done;
 }
+size_t os_safe_write(void* dst, const void* src, size_t len) {
+    struct iovec l = {(void*)src, len}, r = {dst, len};
+    ssize_t n = process_vm_writev(getpid(), &l, 1, &r, 1, 0);
+    if (n >= 0) return (size_t)n;
+    return 0;
+}
 void os_install_fault_handler(void (*cb)(const OsFault*)) {
     g_cb = cb;
+    { const char* e = getenv("JSTARS_WATCH_ADDR"); // Windows-only (debug registers via SetThreadContext)
+      if (e && *e) fprintf(stderr, "watch: JSTARS_WATCH_ADDR is Windows-only, ignored on Linux\n"); }
+    { const char* e = getenv("JSTARS_WATCH_ADDR2");
+      if (e && *e) fprintf(stderr, "watch: JSTARS_WATCH_ADDR2 is Windows-only, ignored on Linux\n"); }
+    { const char* e = getenv("JSTARS_CODEBP");
+      if (e && *e) fprintf(stderr, "watch: JSTARS_CODEBP is Windows-only, ignored on Linux\n"); }
     static uint8_t alt[65536];
     stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt};
     sigaltstack(&ss, NULL);

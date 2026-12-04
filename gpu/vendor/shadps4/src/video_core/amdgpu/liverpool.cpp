@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <boost/preprocessor/stringize.hpp>
 
 #include "common/assert.h"
@@ -150,6 +151,7 @@ u64 HashBytes(const void* p, size_t n) {
     return h;
 }
 void TraceDraw(const AmdGpu::Regs& regs, const char* kind, u32 count) {
+    if (TraceCount() == 0) return; // tracing disabled: skip even the serial increment (~40k draws/s)
     const u64 n = g_draw_serial++;
     if (n < TraceFirst() || n >= TraceFirst() + TraceCount()) return;
     const auto* ps = regs.ps_program.Address<const u8*>();
@@ -1298,12 +1300,21 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     {
         // JStarsReborn diagnostics: every graphics submission is logged; the raw command buffers of
         // the first few are saved next to the log (taken now, before the game reuses the memory).
+        // JGPU_TRACE_SUBMITS=1 keeps the per-submit lines (2/flip, ~120/s at 60 fps, each formatted
+        // twice + written + flushed); unset (default) logs nothing per submit — the 1/s GPU stats
+        // line already reports draws/dispatches/flips. Boot context (first 6) always stays.
+        static const bool trace_submits = [] {
+            const char* e = getenv("JGPU_TRACE_SUBMITS");
+            return e && *e && strcmp(e, "0") != 0;
+        }();
         static std::atomic<u64> serial{0};
         const u64 n = serial++;
-        LOG_INFO(Lib_GnmDriver,
-                 "SubmitGfx #{}: dcb {:#x} ({} dwords), ccb {:#x} ({} dwords)", n,
-                 reinterpret_cast<uintptr_t>(dcb.data()), dcb.size(),
-                 reinterpret_cast<uintptr_t>(ccb.data()), ccb.size());
+        if (trace_submits || n < 6) {
+            LOG_INFO(Lib_GnmDriver,
+                     "SubmitGfx #{}: dcb {:#x} ({} dwords), ccb {:#x} ({} dwords)", n,
+                     reinterpret_cast<uintptr_t>(dcb.data()), dcb.size(),
+                     reinterpret_cast<uintptr_t>(ccb.data()), ccb.size());
+        }
         if (n < 6) {
             const std::string path =
                 fmt::format("{}/pm4-submit-{:03}.bin", jgpu_data_dir(), static_cast<u64>(n));
